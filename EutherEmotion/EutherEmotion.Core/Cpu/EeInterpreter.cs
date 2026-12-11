@@ -570,7 +570,7 @@ public sealed unsafe class EeInterpreter
             case 0x26: State.WriteGprU64(rd, State.ReadGprU64(rs) ^ State.ReadGprU64(rt)); break;                  // XOR
             case 0x27: State.WriteGprU64(rd, ~(State.ReadGprU64(rs) | State.ReadGprU64(rt))); break;               // NOR
             case 0x28: State.WriteGprU64(rd, State.Sa); break;                                                     // MFSA
-            case 0x29: State.Sa = State.ReadGprU32(rs) & 0x7Fu; break;                                             // MTSA
+            case 0x29: State.Sa = State.ReadGprU32(rs); break;                                                    // MTSA
             case 0x2A: State.WriteGprU64(rd, State.ReadGprS64(rs) < State.ReadGprS64(rt) ? 1ul : 0ul); break;      // SLT
             case 0x2B: State.WriteGprU64(rd, State.ReadGprU64(rs) < State.ReadGprU64(rt) ? 1ul : 0ul); break;      // SLTU
 
@@ -635,8 +635,8 @@ public sealed unsafe class EeInterpreter
             case 0x11: State.WriteGprS32(31, (int)(pc + 8)); if (val >= 0) ScheduleBranch(target); break;   // BGEZAL
             case 0x12: State.WriteGprS32(31, (int)(pc + 8)); if (val < 0) ScheduleBranch(target); else NullifyDelaySlot(); break;  // BLTZALL
             case 0x13: State.WriteGprS32(31, (int)(pc + 8)); if (val >= 0) ScheduleBranch(target); else NullifyDelaySlot(); break; // BGEZALL
-            case 0x18: State.Sa = (uint)((State.ReadGprU32(rs) ^ (uint)simm) & 0xF) * 8; break;             // MTSAB
-            case 0x19: State.Sa = (uint)((State.ReadGprU32(rs) ^ (uint)simm) & 0x7) * 16; break;            // MTSAH
+            case 0x18: State.Sa = (uint)((State.ReadGprU32(rs) ^ (uint)simm) & 0xF); break;                 // MTSAB
+            case 0x19: State.Sa = (uint)((State.ReadGprU32(rs) ^ (uint)simm) & 0x7) * 2; break;             // MTSAH
             default:
                 UnimplementedHook?.Invoke(pc, (uint)rt, $"REGIMM 0x{rt:X2}");
                 break;
@@ -1011,6 +1011,18 @@ public sealed unsafe class EeInterpreter
             case 0x13: // PPACW
                 State.WriteGpr128(rd, Vector128.Create(b.GetElement(0), b.GetElement(2), a.GetElement(0), a.GetElement(2)));
                 break;
+            case 0x1B: // PPACB (pack low byte of each halfword in rt -> 0..7, rs -> 8..15)
+            {
+                var ah = a.AsUInt16(); var bh = b.AsUInt16();
+                byte* tmp = stackalloc byte[16];
+                for (int i = 0; i < 8; i++)
+                {
+                    tmp[i] = (byte)(bh.GetElement(i) & 0xFFu);
+                    tmp[8 + i] = (byte)(ah.GetElement(i) & 0xFFu);
+                }
+                State.WriteGpr128(rd, Vector128.Load((uint*)tmp));
+                break;
+            }
             default:
                 UnimplementedHook?.Invoke(pc, instr, $"MMI0 0x{sub:X2}");
                 break;
@@ -1109,16 +1121,12 @@ public sealed unsafe class EeInterpreter
                 State.WriteGpr128(rd, Vector128.Load((uint*)tmp));
                 break;
             }
-            case 0x1B: // PPACB (pack low byte of each halfword in rt -> 0..7, rs -> 8..15)
+            case 0x1B: // QFSRV: extract sixteen bytes from rt followed by rs.
             {
-                var ah = a.AsUInt16(); var bh = b.AsUInt16();
-                byte* tmp = stackalloc byte[16];
-                for (int i = 0; i < 8; i++)
-                {
-                    tmp[i] = (byte)(bh.GetElement(i) & 0xFFu);
-                    tmp[8 + i] = (byte)(ah.GetElement(i) & 0xFFu);
-                }
-                State.WriteGpr128(rd, Vector128.Load((uint*)tmp));
+                byte* pair = stackalloc byte[32];
+                b.AsByte().Store(pair);
+                a.AsByte().Store(pair + 16);
+                State.WriteGpr128(rd, Vector128.Load(pair + (State.Sa & 15)).AsUInt32());
                 break;
             }
             default:

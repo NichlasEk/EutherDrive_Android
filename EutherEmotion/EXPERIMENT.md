@@ -218,3 +218,55 @@ var bytevis identiska med föregående körning. Poängen steg från 0 till
 spelplanen fortfarande av färgfält. Slutvärden efter 325,33 s var
 2 927 950 XGKICK, 19 489 024 GS-primitiver och Halted=0. Resultatet visar
 att spelets logik fortsätter. Det går ännu inte att bedöma styrningen visuellt.
+
+## 2026-12-11 — Första banans geometri i Gradius V
+
+### Spårning
+
+Vid XGKICK 300 000 syntes felaktiga hörn redan i GIF-paketen. Flera
+koordinater låg på (-1728, -1824) efter XYOFFSET och texturkoordinaterna
+innehöll NaN. En separat diagnostikkörning utan rasterisering visade
+orimliga tal i matrisen som VU1 skrev till qword 4–7. EE-rutinen vid
+0x001D87A0 läste in matrisdata med LQ och QFSRV före överföring till VU0.
+
+EE-tolken utförde PPACB på platsen för QFSRV i MMI1. Därmed försvann
+varannan byte även när förskjutningen var noll. QFSRV läser nu ett
+16-bytefönster ur rt följt av rs. PPACB ligger i MMI0. MTSAB och MTSAH
+anger förskjutningen i byte. Kontroll mot
+[PCSX2:s avkodningstabeller](https://raw.githubusercontent.com/PCSX2/pcsx2/master/pcsx2/R5900OpcodeTables.cpp),
+[SA-instruktionerna](https://raw.githubusercontent.com/PCSX2/pcsx2/master/pcsx2/R5900OpcodeImpl.cpp)
+och [MMI-implementationen](https://raw.githubusercontent.com/PCSX2/pcsx2/master/pcsx2/MMI.cpp).
+
+I diagnostikbygget gav EE-ändringen rimliga matrisvärden igen. Bland
+trianglar från XGKICK 300 000 till 302 999 hade tidigare 6 672 av 25 680
+NaN i det sista hörnets S eller T. Efter ändringen var det 0 av 25 067.
+Körningarna når olika scener vid samma antal XGKICK. Mätningen är därför
+en kontroll av numeriska fel, inte en jämförelse av enskilda trianglar.
+
+### Grafik och kontrollbilder
+
+VU1 kör nu CLIPw, FCGET, FCSET, FCEQ, FCAND, FCOR och min/max-varianter.
+GIF sparar Q från PACKED STQ till RGBAQ. GS interpolerar S, T och Q
+före division för trianglar och håller dimvärdet i XYZF skilt från Z.
+Dessa ändringar i GS och VU1:s min/max, CLIPw och FCGET räckte ensamma
+inte för att få fram banan.
+
+Med ordinarie mjukvaru-GS och alla ändringar gav samma knappsekvens
+som i det förlängda bantestet följande bilder.
+
+| Miljarder EE-instruktioner | XGKICK | Bild |
+|---|---:|---|
+| 5 | 79 587 | Oförändrad titelskärm, verifierad med SHA-256 |
+| 8 | 206 636 | Spelarval med planet och stjärnhimmel |
+| 10 | 342 550 | Skepp, motorljus och detaljerad bakgrund |
+| 11 | 620 546 | Skepp och första gruppen fiender |
+| 12 | 894 032 | Fiender längre ned i bilden och 240 poäng |
+
+Första provet till 12 miljarder tog 185,20 s med andra tester igång.
+Det motsvarar cirka 40,7 s emulerad tid. VU1 rapporterade noll träffar
+på instruktionsgränsen. Denna körning föregick en justering så att MFSA
+läser tillbaka hela värdet från MTSA. QFSRV använder de fyra lägsta bitarna.
+
+38 av 38 tester passerade i Release, inklusive alla byteförskjutningar,
+överlappande register, klippflaggor, perspektiv och Z32. PS2-lösningen
+byggde utan varningar. UI och headless fick identiska kärnbibliotek.

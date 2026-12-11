@@ -12,6 +12,45 @@ internal static unsafe class Program
     private static int _passed;
     private static int _failed;
 
+    private static void TestQfsrv()
+    {
+        using var ps2 = new Ps2System();
+        const uint entry = 0x100000;
+        var cpu = ps2.Ee;
+        var lo = Vector128.Create(0x03020100u, 0x07060504u, 0x0B0A0908u, 0x0F0E0D0Cu);
+        var hi = Vector128.Create(0x13121110u, 0x17161514u, 0x1B1A1918u, 0x1F1E1D1Cu);
+        ps2.Bus.Write32(entry + 4, 0x70410EE8); // QFSRV r1,r2,r1 (source aliases destination)
+        ps2.Bus.Write32(entry + 8, 0x00002028); // MFSA r4
+        for (int i = 0; i < 24; i++)
+        {
+            bool half = i >= 16;
+            int offset = half ? ((i ^ 3) & 7) * 2 : (i ^ 3);
+            ps2.Bus.Write32(entry, half ? 0x04790003u : 0x04780003u); // MTSAH / MTSAB r3,3
+            cpu.Reset(entry);
+            cpu.State.WriteGpr128(1, lo);
+            cpu.State.WriteGpr128(2, hi);
+            cpu.State.WriteGprS32(3, i);
+            cpu.RunBlock(3);
+            AssertEq(cpu.State.ReadGprU32(4), (uint)offset, "SA byte offset");
+            var bytes = cpu.State.ReadGpr128(1).AsByte();
+            for (int j = 0; j < 16; j++)
+                AssertEq(bytes.GetElement(j), (byte)(offset + j), "QFSRV concatenated sources");
+        }
+        cpu.Reset(entry);
+        cpu.State.WriteGprS32(3, 0x1234);
+        ps2.Bus.Write32(entry, 0x00600029); // MTSA r3
+        cpu.RunBlock(3);
+        AssertEq(cpu.State.ReadGprU32(4), 0x1234u, "MTSA/MFSA round trip");
+
+        cpu.Reset(entry);
+        cpu.State.WriteGpr128(1, lo);
+        cpu.State.WriteGpr128(2, hi);
+        ps2.Bus.Write32(entry, 0x70410EC8); // PPACB r1,r2,r1
+        cpu.Step();
+        for (int j = 0; j < 16; j++)
+            AssertEq(cpu.State.ReadGpr128(1).AsByte().GetElement(j), (byte)(j * 2), "PPACB low bytes");
+    }
+
     private static void TestIopIdle()
     {
         using var ps2 = new Ps2System();
@@ -208,6 +247,49 @@ internal static unsafe class Program
         AssertEq(Read(4, 3), 255u, "protected lane");
     }
 
+    private static void TestVuClip()
+    {
+        using var ps2 = new Ps2System();
+        var vu = ps2.Vu1;
+        vu.Vf[1] = Vector128.Create(3f, -4f, 2f, -2f);
+        vu.Vf[2] = Vector128.Create(-4f, 4f, -3f, 2f);
+        vu.I = 1f;
+        void Pair(uint index, uint upper, uint lower = 0x8000033C)
+        {
+            ps2.Bus.Write32(0x11008000 + index * 8, lower);
+            ps2.Bus.Write32(0x11008004 + index * 8, upper);
+        }
+        Pair(0, 0x01E109FF); // CLIPw vf1,vf1
+        Pair(1, 0x01E211FF); // CLIPw vf2,vf2
+        Pair(2, 0x01E008DF); // MINIi vf3,vf1,I
+        Pair(3, 0x008018DD); // MAXi.y vf3,vf3,I
+        Pair(4, 0x01E01110); // MAXx vf4,vf2,vf0
+        Pair(5, 0x400002FF, 0x38050000); // FCGET vi5
+        Pair(6, 0x2FF);
+        vu.ExecuteMicro(0, 0, 0);
+        AssertEq(vu.Vi[5], (ushort)((9 << 6) | 38), "Clip signs, absolute W and strict bounds");
+        AssertEq(vu.Vf[3].GetElement(0), 1f, "MINIi upper bound");
+        AssertEq(vu.Vf[3].GetElement(1), 1f, "MAXi lower bound");
+        AssertEq(vu.Vf[3].GetElement(3), -2f, "MAXi preserves unselected W");
+        AssertEq(vu.Vf[4].GetElement(0), 0f, "MAXx clamps negative X");
+        AssertEq(vu.Vf[4].GetElement(1), 4f, "MAXx retains positive Y");
+        vu.ExecuteMicro(0, 0, 0);
+        AssertEq(vu.ClipFlags, 0x266266u, "Four clip results survive across micro calls");
+        AssertEq(vu.Vi[5], (ushort)0x266, "FCGET reads only twelve low bits");
+        foreach (var (instruction, expected) in new (uint, ushort)[]
+        {
+            (0x20100001, 1), (0x20000001, 0), (0x24100000, 1),
+            (0x24000002, 0), (0x26EFFFFE, 1), (0x26EFFFFC, 0)
+        })
+        {
+            Pair(0, 0x2FF, 0x22100001); // FCSET
+            Pair(1, 0x400002FF, instruction);
+            Pair(2, 0x2FF);
+            vu.ExecuteMicro(0, 0, 0);
+            AssertEq(vu.Vi[1], expected, $"Clip predicate {instruction:X8}");
+        }
+    }
+
     private static void TestVuDelayAndConversion()
     {
         using var ps2 = new Ps2System();
@@ -317,6 +399,7 @@ internal static unsafe class Program
         Run("GS aligned block fills match individual pixels", TestGsBlockFill);
         Run("GS physical page, block and column addresses", TestGsLayout);
         Run("GS RGB24 stream and high indexed lanes", TestGsPackedTransfer);
+        Run("EE QFSRV all byte alignments and PPACB decode", TestQfsrv);
         Run("IOP self jump, delay slot and IRQ equivalence", TestIopIdle);
         Run("EE idle loop batching matches single steps", TestIdleLoop);
         Run("EventScheduler ordering & cancel", TestScheduler);
@@ -330,9 +413,12 @@ internal static unsafe class Program
         Run("GIF PATH3 DMA -> Software GS rasterizer & scanout", TestGifAndSoftwareGs);
         Run("Software GS CSR VSync/FINISH, texture & alpha blending", TestGsCsrTextureAlpha);
         Run("Software GS PSMT8/PSMT4 CLUT textures, Z-buffer & alpha test", TestGsClutAndDepthAlpha);
+        Run("GIF packed STQ perspective division", TestPackedPerspective);
+        Run("GS XYZF fog does not affect Z32 depth", TestFogDepth);
         Run("GIF PACKED XYZF2 keeps Y independent of Z", TestGifPackedXyzf);
         Run("GIF PACKED 128-bit RGBAQ & XYZ2 unpacking", TestGifPackedMode);
         Run("VIF1 packed vectors, skip, fill and mask", TestVifUnpack);
+        Run("VU1 clipping history, FCGET and masked bounds", TestVuClip);
         Run("VU1 branch and end delay slots, ITOF4, FTOI4 and MTIR", TestVuDelayAndConversion);
         Run("VU1 micro-mode XGKICK -> GIF PATH1 -> GS scanout", TestVu1XgKick);
         Run("HardwareGsRenderer GPU triangle/sprite batching", TestHardwareGsBatcher);
@@ -645,6 +731,40 @@ internal static unsafe class Program
         int off = 10 * stride + 10 * 4;
         Assert(fb[off + 0] > 100 && fb[off + 0] < 140, $"Alpha blended B expected ~127, got {fb[off + 0]}");
         Assert(fb[off + 2] > 100 && fb[off + 2] < 140, $"Alpha blended R expected ~127, got {fb[off + 2]}");
+    }
+
+    private static void TestPackedPerspective()
+    {
+        using var ps2 = new Ps2System();
+        var gs = (Core.Video.SoftwareGsRenderer)ps2.Gs;
+        Upload(gs, 0, 12, 0, 1, 0x800000AB); // texel 4 in block 1
+        gs.WriteInternalRegister(6, 1 | (1ul << 14) | (3ul << 26) | (1ul << 35));
+        ulong tag = 3 | (1ul << 46) | (0x13ul << 47) | (3ul << 60);
+        ps2.Gif.WriteQword(Vector128.Create(tag, 0x512ul).AsUInt32());
+        void Vertex(uint x, uint y, float s, float q)
+        {
+            ps2.Gif.WriteQword(Vector128.Create(s, 0f, q, 0f).AsUInt32());
+            ps2.Gif.WriteQword(Vector128.Create(128u));
+            ps2.Gif.WriteQword(Vector128.Create(x << 4, y << 4, 0u, 0u));
+        }
+        Vertex(0, 0, 0, 1);
+        Vertex(8, 0, 3, 3);
+        Vertex(0, 8, 0, 1);
+        var fb = gs.GetFrameBufferBgra32(out _, out _, out int stride);
+        // At x=2, S=0.75 and Q=1.5. Linear UV would select texel 2.
+        AssertEq(fb[stride + 2 * 4 + 2], (byte)0xAB, "Interpolate STQ before division");
+    }
+
+    private static void TestFogDepth()
+    {
+        using var gs = new Core.Video.SoftwareGsRenderer();
+        gs.Reset();
+        gs.WriteInternalRegister(0x4E, 1);
+        gs.WriteInternalRegister(0x47, 3ul << 16);
+        gs.WriteInternalRegister(0, 6);
+        gs.WriteInternalRegister(4, 0);
+        gs.WriteInternalRegister(4, 0xFE12345600100010);
+        AssertEq(BinaryPrimitives.ReadUInt32LittleEndian(gs.Vram[(8192 + 6144)..]), 0x123456u, "XYZF2 writes only Z");
     }
 
     private static void TestGifPackedMode()

@@ -18,6 +18,7 @@ public sealed unsafe class Vu1Unit
     public readonly Vector128<float>[] Vf = new Vector128<float>[32];
     public readonly ushort[] Vi = new ushort[16];
     public Vector128<float> Acc;
+    public uint ClipFlags { get; private set; }
     public float Q = 1.0f;
     public float P = 0.0f;
     public float I = 0.0f;
@@ -46,6 +47,7 @@ public sealed unsafe class Vu1Unit
         Array.Clear(Vi);
         Vf[0] = Vector128.Create(0f, 0f, 0f, 1f);
         Acc = Vector128<float>.Zero;
+        ClipFlags = 0;
         Q = 1.0f;
         P = 0.0f;
         I = 0.0f;
@@ -155,6 +157,16 @@ public sealed unsafe class Vu1Unit
             case 0x09: WriteVf(fd, Acc + s * Vector128.Create(t.GetElement(1)), dest); break;
             case 0x0A: WriteVf(fd, Acc + s * Vector128.Create(t.GetElement(2)), dest); break;
             case 0x0B: WriteVf(fd, Acc + s * Vector128.Create(t.GetElement(3)), dest); break;
+            case >= 0x10 and <= 0x13:
+                WriteVf(fd, Vector128.Max(s, Vector128.Create(t.GetElement((int)funct & 3))), dest);
+                break;
+            case >= 0x14 and <= 0x17:
+                WriteVf(fd, Vector128.Min(s, Vector128.Create(t.GetElement((int)funct & 3))), dest);
+                break;
+            case 0x1D: WriteVf(fd, Vector128.Max(s, Vector128.Create(I)), dest); break;
+            case 0x1F: WriteVf(fd, Vector128.Min(s, Vector128.Create(I)), dest); break;
+            case 0x2B: WriteVf(fd, Vector128.Max(s, t), dest); break;
+            case 0x2F: WriteVf(fd, Vector128.Min(s, t), dest); break;
             case 0x18: WriteVf(fd, s * Vector128.Create(t.GetElement(0)), dest); break;
             case 0x19: WriteVf(fd, s * Vector128.Create(t.GetElement(1)), dest); break;
             case 0x1A: WriteVf(fd, s * Vector128.Create(t.GetElement(2)), dest); break;
@@ -188,6 +200,19 @@ public sealed unsafe class Vu1Unit
                             var overflow = Vector128.GreaterThanOrEqual(scaled, Vector128.Create(2147483648f));
                             WriteVf(ft, Vector128.ConditionalSelect(overflow.AsInt32(), Vector128.Create(int.MaxValue), result).AsSingle(), dest);
                         }
+                        break;
+                    }
+                    case 0x1F: // CLIPw shifts in the six plane tests for this vertex.
+                    {
+                        float w = MathF.Abs(t.GetElement(3));
+                        uint flags = 0;
+                        for (int lane = 0; lane < 3; lane++)
+                        {
+                            float value = s.GetElement(lane);
+                            if (value > w) flags |= 1u << (2 * lane);
+                            if (value < -w) flags |= 2u << (2 * lane);
+                        }
+                        ClipFlags = ((ClipFlags << 6) | flags) & 0xFFFFFF;
                         break;
                     }
                     case 0x18: WriteAcc(s * Vector128.Create(t.GetElement(0)), dest); break; // MULAx
@@ -258,6 +283,21 @@ public sealed unsafe class Vu1Unit
                 Vi[ft & 15] = (ushort)(Vi[fs & 15] - imm15);
                 break;
             }
+            case 0x10: // FCEQ
+                Vi[1] = (ushort)(ClipFlags == (lower & 0xFFFFFF) ? 1 : 0);
+                break;
+            case 0x11: // FCSET
+                ClipFlags = lower & 0xFFFFFF;
+                break;
+            case 0x12: // FCAND
+                Vi[1] = (ushort)((ClipFlags & lower) != 0 ? 1 : 0);
+                break;
+            case 0x13: // FCOR
+                Vi[1] = (ushort)(((ClipFlags | lower) & 0xFFFFFF) == 0xFFFFFF ? 1 : 0);
+                break;
+            case 0x1C: // FCGET
+                Vi[ft & 15] = (ushort)(ClipFlags & 0xFFF);
+                break;
             case 0x20: // B (unconditional branch)
                 branchPending = true;
                 branchTarget = (uint)(nextPc + imm11 * 8);

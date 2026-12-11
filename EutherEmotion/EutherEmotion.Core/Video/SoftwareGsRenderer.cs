@@ -73,7 +73,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         public int X, Y;
         public uint Z;
         public int U, V;
-        public float S, T;
+        public float S, T, Q;
         public byte R, G, B, A;
     }
 
@@ -117,6 +117,8 @@ public sealed class SoftwareGsRenderer : IGsRenderer
 
         _primRegister = _primMode = 0;
         _usePrimAttributes = true;
+        _curS = _curT = 0;
+        _curQ = 1;
         _curR = _curG = _curB = _curA = 0x80;
         _fbBase[0] = _fbBase[1] = 0;
         _fbWidth[0] = _fbWidth[1] = 640;
@@ -219,7 +221,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
                 _curB = (byte)((value >> 16) & 0xFFu);
                 _curA = (byte)((value >> 24) & 0xFFu);
                 uint qBits = (uint)(value >> 32);
-                if (qBits != 0) _curQ = BitConverter.UInt32BitsToSingle(qBits);
+                _curQ = qBits == 0 ? 1f : BitConverter.UInt32BitsToSingle(qBits);
                 break;
 
             case 0x02: // ST (2x float32)
@@ -305,11 +307,15 @@ public sealed class SoftwareGsRenderer : IGsRenderer
             }
 
             case 0x04: // XYZF2
+                value &= 0x00FFFFFFFFFFFFFFul; // F is separate from the 24-bit depth.
+                goto case 0x05;
             case 0x05: // XYZ2
                 PushVertex(value, kick: true);
                 break;
 
             case 0x0C: // XYZF3 (no kick)
+                value &= 0x00FFFFFFFFFFFFFFul;
+                goto case 0x0D;
             case 0x0D: // XYZ3 (no kick)
                 PushVertex(value, kick: false);
                 break;
@@ -475,8 +481,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
             Z = (uint)(xyz >> 32),
             U = _curU,
             V = _curV,
-            S = _curQ != 0f ? _curS / _curQ : _curS,
-            T = _curQ != 0f ? _curT / _curQ : _curT,
+            S = _curS, T = _curT, Q = _curQ,
             R = _curR,
             G = _curG,
             B = _curB,
@@ -867,8 +872,11 @@ public sealed class SoftwareGsRenderer : IGsRenderer
                     }
                     else
                     {
-                        float s = (w0 * v0.S + w1 * v1.S + w2 * v2.S) / area;
-                        float t = (w0 * v0.T + w1 * v1.T + w2 * v2.T) / area;
+                        // Divide after interpolation. The common area factor cancels.
+                        float q = w0 * v0.Q + w1 * v1.Q + w2 * v2.Q;
+                        if (q == 0) q = area;
+                        float s = (w0 * v0.S + w1 * v1.S + w2 * v2.S) / q;
+                        float t = (w0 * v0.T + w1 * v1.T + w2 * v2.T) / q;
                         u = (int)(s * _texWidth[ctx]);
                         v = (int)(t * _texHeight[ctx]);
                     }

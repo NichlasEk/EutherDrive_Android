@@ -20,6 +20,7 @@ public sealed class GifController
     private int _nreg;
     private int _regIndex;
     private ulong _regs;
+    private uint _packedQ;
 
     public GifController(IGsRenderer gs)
     {
@@ -75,6 +76,7 @@ public sealed class GifController
             _nreg = (int)((lo >> 60) & 0xFul);
             if (_nreg == 0) _nreg = 16;
             _regs = hi;
+            _packedQ = 0x3F800000; // Each tag starts with Q = 1.
             _regIndex = 0;
 
             if (pre && _flg == 0)
@@ -100,10 +102,11 @@ public sealed class GifController
                     case 0x01: // RGBAQ: 4 x 32-bit lanes -> R, G, B, A
                     {
                         ulong rgba = (w0 & 0xFFul) | ((w1 & 0xFFul) << 8) | ((w2 & 0xFFul) << 16) | ((w3 & 0xFFul) << 24);
-                        _gs.WriteInternalRegister(0x01, rgba);
+                        _gs.WriteInternalRegister(0x01, rgba | ((ulong)_packedQ << 32));
                         break;
                     }
                     case 0x02: // ST
+                        _packedQ = w2; // STQ latches Q for the next packed RGBA.
                         _gs.WriteInternalRegister(0x02, lo);
                         break;
                     case 0x03: // UV

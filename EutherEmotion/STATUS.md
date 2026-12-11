@@ -2,14 +2,14 @@
 
 **Senast uppdaterad:** 2026-12-11  
 **Branch:** `main`  
-**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **34/34** enhetstester gröna.
+**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **38/38** enhetstester gröna.
 
 ---
 
 ## Verifierade milstolpar
 
 - **PS2 BIOS (`ps2-0160a-20010427.bin`):** Bootar hela Sony-kerneln, initierar 32 MB RDRAM, TLB/KSEG3, IOP, SIF, SPU2, CDVD och startar `OSDSYS` med **ren, korrekt 4:3-bild live i `EutherDrive.UI`** ("Sony Computer Entertainment" + glödande ljuspunkter med korrekt interlace-scanout och `ALPHA_1/2`-blending).
-- **Gradius V (SLUS_207.12)** visar minneskortsdialogen i 640×448 med EE-tolken. Med skriptad handkontroll går det att passera titelskärmen, huvudmenyn och spelarvalet. Första banans poängräknare och utrustningsrad syns, men stora felritade polygoner täcker spelplanen. Testet använder en ISO med 2048 byte per sektor och amerikansk BIOS 0160a från 2001-04-27. Se [körprotokollet](EXPERIMENT.md) för begränsningar och reproduktion.
+- **Gradius V (SLUS_207.12)** visar minneskortsdialogen i 640×448 med EE-tolken. Med skriptad handkontroll går det att passera titelskärmen, huvudmenyn och spelarvalet. Första banan visar nu skeppet, fiender och en rullande bakgrund. Poängen når 240 vid 12 miljarder EE-instruktioner. Testet använder en ISO med 2048 byte per sektor och amerikansk BIOS 0160a från 2001-04-27. Se [körprotokollet](EXPERIMENT.md) för begränsningar och reproduktion.
 - **EutherDrive-integration:** `Ps2Adapter` är kopplad i `EutherDrive.Core` och `EutherDrive.UI` med stöd för `.elf`, `.iso` (med automatisk BIOS-detektering) och 4 MB PS2 BIOS `.bin`.
 
 ---
@@ -18,7 +18,7 @@
 
 | Komponent | Status | Nyckelfiler |
 |---|---|---|
-| **EE CPU (R5900 Interpreter)** | Fungerande | `EutherEmotion.Core/Cpu/EeInterpreter.cs`, `EeState.cs` — 32/64-bit MIPS, 128-bit `LQ`/`SQ`, MMI SIMD, `MULT`/`MADD`/`MULT1`/`DIV1`/`PLZCW`, COP0 (`TLBWI`/`TLBWR`/`TLBR`/`TLBP`, dedikerad Interrupt-vektor `0x8000_0200`, `ERET`), COP1 FPU. |
+| **EE CPU (R5900 Interpreter)** | Fungerande | `EutherEmotion.Core/Cpu/EeInterpreter.cs`, `EeState.cs` — 32/64-bit MIPS, 128-bit `LQ`/`SQ`, MMI SIMD inklusive QFSRV och PPACB, `MULT`/`MADD`/`MULT1`/`DIV1`/`PLZCW`, COP0 (`TLBWI`/`TLBWR`/`TLBR`/`TLBP`, dedikerad Interrupt-vektor `0x8000_0200`, `ERET`), COP1 FPU. |
 | **EE IL-JIT (Dynarec)** | Grund klar (616 MIPS på tät loop) | `EutherEmotion.Core/Cpu/EeJit.cs` — `DynamicMethod` med inlinad 4 KB fastmem page-table. Avstängd som default i `Ps2Adapter` tills hot-block-tröskel införs (undviker kall kompileringskostnad under boot). |
 | **VU0 (COP2) & VU1** | Fungerande | `EutherEmotion.Core/Cpu/Vu0State.cs` (komplett 3D-matte: `VMULA`/`VMADDA`/`VMSUBA`, `VFTOI`/`VITOF`, `VDIV`/`VSQRT`/`VRSQRT`, `VOPMULA`/`VOPMSUB`, `VCLIPw`), `Vu1Unit.cs` (VLIW micro-mode + `XGKICK` -> GIF PATH1). |
 | **Minne, Bus, DMAC, VIF, SIF** | Fungerande | `EeMemory.cs` (32 MB RDRAM, 16 KB Scratchpad, 4 MB BIOS, 2 MB IOP RAM, 4 KB fastmem + TLB KSEG3-mappning), `EeBus.cs`, `EeDmac.cs` (10 kanaler, chain mode, 64-bit `TTE=1`), `VifUnit.cs`, `SifController.cs`, `MchController.cs`. |
@@ -31,9 +31,9 @@
 ## Nästa steg (när vi fortsätter)
 
 1. **Gradius V och GS**
-   Spåra den första felritade triangeln efter NOW LOADING från VU1 via GIF till GS. Kontrollera hörnkoordinater, klippning och djupvärden. Se [senaste körningarna](EXPERIMENT.md).
+   Kontrollera återstående texturfel och jämför bildtider för samma sekvens på första banan. Se [senaste körningarna](EXPERIMENT.md).
    Sidlayouten för PSMCT32, PSMCT16, PSMCT16S, PSMT8 och PSMT4 har kontrollerats.
-   Paletthantering, perspektivkorrektion och full VU-pipelining återstår.
+   Trianglar använder perspektivkorrekta texturkoordinater. Kontroll av paletter och noggrann VU-timing återstår.
 2. **Prestanda & JIT:**
    - Lägg till exekveringsräknare (hot-block-tröskel, t.ex. 32 körningar) i `EeJit` så kalla init-block tolkas medan varma spel- och loopblock JIT-kompileras.
    - Utöka `EeJit` med branch-linking samt inlining av FPU/VU0/MMI för högre FPS i riktiga spel.
