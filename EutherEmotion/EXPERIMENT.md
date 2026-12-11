@@ -207,3 +207,14 @@ identiska EutherEmotion.Core.dll. En separat körning via Ps2Adapter visade
 spelarvalet vid bildruta 1 600 och gav 1 600 PCM-värden per bildruta
 (48 kHz stereo) med mätbar signal. Ljudkvalitet och fysisk handkontroll
 har inte testats.
+
+### Förlängt bantest
+
+Samma körning till 16 miljarder med extra kryss vid 10,10–10,14,
+11,10–11,14, 12,10–12,14, 13,10–13,25 och 14,80–15,30 miljarder samt
+upp vid 14,10–14,20 miljarder. Bilderna vid 8, 9, 10 och 11 miljarder
+var bytevis identiska med föregående körning. Poängen steg från 0 till
+240 vid 12 miljarder och 720 vid 14 miljarder. Vid 16 miljarder täcktes
+spelplanen fortfarande av färgfält. Slutvärden efter 325,33 s var
+2 927 950 XGKICK, 19 489 024 GS-primitiver och Halted=0. Resultatet visar
+att spelets logik fortsätter. Det går ännu inte att bedöma styrningen visuellt.
