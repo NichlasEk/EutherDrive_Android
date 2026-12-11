@@ -84,16 +84,53 @@ public sealed class GifController
 
         switch (_flg)
         {
-            case 0: // PACKED
+            case 0: // PACKED (exact 128-bit PS2 GIF PACKED unpacking!)
             {
                 byte reg = (byte)((_regs >> (_regIndex * 4)) & 0xFul);
-                if (reg == 0x0E) // A+D: address in hi[7:0], data in lo
+                uint w0 = q.GetElement(0);
+                uint w1 = q.GetElement(1);
+                uint w2 = q.GetElement(2);
+                uint w3 = q.GetElement(3);
+
+                switch (reg)
                 {
-                    _gs.WriteInternalRegister((byte)(hi & 0xFFu), lo);
-                }
-                else if (reg != 0x0F) // 0x0F = NOP
-                {
-                    _gs.WriteInternalRegister(reg, lo);
+                    case 0x00: // PRIM
+                        _gs.WriteInternalRegister(0x00, lo & 0x7FFul);
+                        break;
+                    case 0x01: // RGBAQ: 4 x 32-bit lanes -> R, G, B, A
+                    {
+                        ulong rgba = (w0 & 0xFFul) | ((w1 & 0xFFul) << 8) | ((w2 & 0xFFul) << 16) | ((w3 & 0xFFul) << 24);
+                        _gs.WriteInternalRegister(0x01, rgba);
+                        break;
+                    }
+                    case 0x02: // ST
+                        _gs.WriteInternalRegister(0x02, lo);
+                        break;
+                    case 0x03: // UV
+                        _gs.WriteInternalRegister(0x03, (w0 & 0x3FFFul) | ((w1 & 0x3FFFul) << 16));
+                        break;
+                    case 0x04: // XYZF2 (or XYZF3 if ADC bit w3[15] is set)
+                    {
+                        bool adc = (w3 & 0x8000u) != 0;
+                        ulong xyzf = (w0 & 0xFFFFul) | ((w1 & 0xFFFFul) << 16) | (((w2 >> 4) & 0xFFFFFFul) << 32) | (((w3 >> 4) & 0xFFul) << 56);
+                        _gs.WriteInternalRegister(adc ? (byte)0x0C : (byte)0x04, xyzf);
+                        break;
+                    }
+                    case 0x05: // XYZ2 (or XYZ3 if ADC bit w3[15] is set)
+                    {
+                        bool adc = (w3 & 0x8000u) != 0;
+                        ulong xyz = (w0 & 0xFFFFul) | ((w1 & 0xFFFFul) << 16) | ((ulong)w2 << 32);
+                        _gs.WriteInternalRegister(adc ? (byte)0x0D : (byte)0x05, xyz);
+                        break;
+                    }
+                    case 0x0E: // A+D: register in hi[7:0], 64-bit data in lo
+                        _gs.WriteInternalRegister((byte)(hi & 0xFFu), lo);
+                        break;
+                    case 0x0F: // NOP
+                        break;
+                    default:
+                        _gs.WriteInternalRegister(reg, lo);
+                        break;
                 }
 
                 _regIndex++;

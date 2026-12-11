@@ -24,6 +24,7 @@ internal static unsafe class Program
         Run("R5900 COP1 single-precision FPU", TestCop1Fpu);
         Run("GIF PATH3 DMA -> Software GS rasterizer & scanout", TestGifAndSoftwareGs);
         Run("Software GS CSR VSync/FINISH, texture & alpha blending", TestGsCsrTextureAlpha);
+        Run("GIF PACKED 128-bit RGBAQ & XYZ2 unpacking", TestGifPackedMode);
         Run("VU1 micro-mode XGKICK -> GIF PATH1 -> GS scanout", TestVu1XgKick);
         Run("HardwareGsRenderer GPU triangle/sprite batching", TestHardwareGsBatcher);
         Run("SPU2 48-voice PS-ADPCM decoder & stereo mixer", TestSpu2Adpcm);
@@ -332,6 +333,28 @@ internal static unsafe class Program
         int off = 10 * stride + 10 * 4;
         Assert(fb[off + 0] > 100 && fb[off + 0] < 140, $"Alpha blended B expected ~127, got {fb[off + 0]}");
         Assert(fb[off + 2] > 100 && fb[off + 2] < 140, $"Alpha blended R expected ~127, got {fb[off + 2]}");
+    }
+
+    private static void TestGifPackedMode()
+    {
+        using var ps2 = new Ps2System();
+        // GIFtag: NLOOP=1, EOP=1, PRE=1, PRIM=6 (Sprite), FLG=0 (PACKED), NREG=3, REGS = [RGBAQ(1), XYZ2(5), XYZ2(5)]
+        ulong tagLo = 1ul | (1ul << 15) | (1ul << 46) | (6ul << 47) | (3ul << 60);
+        ulong tagHi = 0x551ul; // reg0=1 (RGBAQ), reg1=5 (XYZ2), reg2=5 (XYZ2)
+        ps2.Gif.WriteQword(Vector128.Create(tagLo, tagHi).AsUInt32());
+
+        // PACKED RGBAQ: 4 x 32-bit lanes -> R=0xAA, G=0xBB, B=0xCC, A=0x80
+        ps2.Gif.WriteQword(Vector128.Create(0xAAu, 0xBBu, 0xCCu, 0x80u));
+        // PACKED XYZ2 #0: X=20<<4, Y=30<<4, Z=0, ADC=0
+        ps2.Gif.WriteQword(Vector128.Create(20u << 4, 30u << 4, 0u, 0u));
+        // PACKED XYZ2 #1: X=50<<4, Y=60<<4, Z=0, ADC=0
+        ps2.Gif.WriteQword(Vector128.Create(50u << 4, 60u << 4, 0u, 0u));
+
+        var fb = ps2.Gs.GetFrameBufferBgra32(out _, out _, out int stride);
+        int off = 40 * stride + 30 * 4;
+        AssertEq(fb[off + 0], (byte)0xCC, "GIF PACKED B");
+        AssertEq(fb[off + 1], (byte)0xBB, "GIF PACKED G");
+        AssertEq(fb[off + 2], (byte)0xAA, "GIF PACKED R");
     }
 
     private static void TestVu1XgKick()
