@@ -236,6 +236,10 @@ public sealed unsafe class EeBus
         if (paddr >= 0x1200_0000u && paddr < 0x1200_2000u)
             return (uint)Gs.ReadPrivilegedRegister(paddr);
 
+        // EE SetGsCrt / Video mode init handshake (0x1A00_0000 .. 0x1A00_000F)
+        if (paddr >= 0x1A00_0000u && paddr < 0x1A00_0010u)
+            return 0x0001_0001u;
+
         LogMmio?.Invoke($"[MMIO R32] Unhandled 0x{paddr:X8} (vaddr 0x{vaddr:X8})");
         return 0;
     }
