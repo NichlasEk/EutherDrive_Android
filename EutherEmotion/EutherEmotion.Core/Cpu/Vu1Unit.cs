@@ -27,6 +27,7 @@ public sealed unsafe class Vu1Unit
 
     public long MicroInstructionsExecuted { get; private set; }
     public long XgKicks { get; private set; }
+    public Action<string>? Log { get; set; }
 
     public Vu1Unit(byte* codeMem, byte* dataMem, GifController gif)
     {
@@ -323,9 +324,9 @@ public sealed unsafe class Vu1Unit
                                 Q = den != 0f ? num / den : 0f;
                                 break;
                             }
-                            case 0x64: Vi[ft & 15] = (ushort)XItop; break; // XITOP
-                            case 0x6C: Vi[ft & 15] = (ushort)XTop; break;  // XTOP
-                            case 0x6E: // XGKICK -> stream GIF packet from VU1 Data Memory to GIF PATH1!
+                            case 0x68: Vi[ft & 15] = (ushort)XTop; break;  // XTOP  (11010_111100)
+                            case 0x69: Vi[ft & 15] = (ushort)XItop; break; // XITOP (11010_111101)
+                            case 0x6C: // XGKICK (11011_111100) -> stream GIF packet from VU1 Data Memory to GIF PATH1!
                                 ExecuteXgKick(Vi[fs & 15]);
                                 break;
                         }

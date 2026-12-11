@@ -14,6 +14,7 @@ public sealed class IopSio2
     private readonly Queue<byte> _fifoOut = new(256);
 
     private uint _ctrl;
+    private bool _transferPending;
     private uint _recv1 = 0x1D100u;
     private uint _recv2 = 0x0000Fu;
     private uint _recv3;
@@ -26,6 +27,7 @@ public sealed class IopSio2
 
     public bool HasOutput => _fifoOut.Count > 0;
     public Action? OnTransferComplete { get; set; }
+    public Action<string>? Log { get; set; }
 
     public IopSio2(Action<int> raiseIrq)
     {
@@ -40,6 +42,7 @@ public sealed class IopSio2
         _fifoIn.Clear();
         _fifoOut.Clear();
         _ctrl = 0;
+        _transferPending = false;
         _recv1 = 0x1D100u;
         _recv2 = 0x0000Fu;
         _recv3 = 0;
@@ -118,18 +121,39 @@ public sealed class IopSio2
                 break;
             case 0x68: // CTRL
                 _ctrl = value & ~1u;
-                if ((value & 0x0Cu) != 0)
+                if ((value & 1u) == 0 && (value & 0x0Cu) != 0)
                 {
                     _fifoIn.Clear();
                     _fifoOut.Clear();
+                    _transferPending = false;
                 }
                 if ((value & 1u) != 0) // Start transfer
                 {
-                    ProcessTransfer();
-                    OnTransferComplete?.Invoke();
-                    _raiseIrq(17);
+                    if (_fifoIn.Count > 0)
+                    {
+                        _transferPending = false;
+                        ProcessTransfer();
+                        OnTransferComplete?.Invoke();
+                        _raiseIrq(17);
+                    }
+                    else
+                    {
+                        // Wait for SIO2in DMA (ch11) to fill FIFO_IN
+                        _transferPending = true;
+                    }
                 }
                 break;
+        }
+    }
+
+    public void NotifyDmaInComplete()
+    {
+        if (_transferPending)
+        {
+            _transferPending = false;
+            ProcessTransfer();
+            OnTransferComplete?.Invoke();
+            _raiseIrq(17);
         }
     }
 
@@ -138,6 +162,7 @@ public sealed class IopSio2
         byte[] input = _fifoIn.ToArray();
         _fifoIn.Clear();
         _fifoOut.Clear();
+        Log?.Invoke($"[SIO2] len={input.Length} port={_send3[0] & 3u} b0={(input.Length > 0 ? input[0] : 0):X2} b1={(input.Length > 1 ? input[1] : 0):X2} send3[0]=0x{_send3[0]:X8}");
 
         if (input.Length < 2)
         {

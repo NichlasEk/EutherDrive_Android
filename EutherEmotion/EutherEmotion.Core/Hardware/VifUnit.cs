@@ -16,6 +16,7 @@ public sealed unsafe class VifUnit
     private readonly int _vuDataMask;
     private readonly GifController? _gif; // PATH2 (VIF1 only)
     public Action<uint, uint, uint>? OnMscal { get; set; }
+    public Action<string>? Log { get; set; }
 
     public uint Stat { get; private set; }
     public uint Err { get; private set; }
@@ -28,6 +29,8 @@ public sealed unsafe class VifUnit
     public uint Base { get; private set; }
     public uint Ofst { get; private set; }
     public uint Top { get; private set; }
+    public string DebugState => $"state={_state} rem={_wordsRemaining} code=0x{Code:X8} words={TotalWords}";
+    public long TotalWords { get; private set; }
     public uint Itop { get; private set; }
     public uint Tops { get; private set; }
     public readonly uint[] Row = new uint[4];
@@ -117,6 +120,7 @@ public sealed unsafe class VifUnit
 
     public void WriteFifoWord(uint word)
     {
+        TotalWords++;
         switch (_state)
         {
             case State.Command:
@@ -173,6 +177,8 @@ public sealed unsafe class VifUnit
         uint cmd = (word >> 24) & 0x7Fu;
         uint num = (word >> 16) & 0xFFu;
         uint imm = word & 0xFFFFu;
+        if (cmd != 0)
+            Log?.Invoke($"[VIF{_id}] cmd=0x{cmd:X2} num=0x{num:X2} imm=0x{imm:X4} raw=0x{word:X8}");
 
         if ((cmd & 0x60u) == 0x60u) // UNPACK
         {

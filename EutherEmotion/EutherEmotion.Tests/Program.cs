@@ -374,10 +374,10 @@ internal static unsafe class Program
         ps2.Bus.Write128(vu1Data + 64, Vector128.Create(xyz1, 0x05ul).AsUInt32());
 
         // Write 2 VU1 64-bit instructions at VU1 Code Memory 0 (0x1100_8000):
-        // Instr 0: Lower = XGKICK vi00 (op=0x40, op2=0x6E -> shamt=0x1B, funct=0x3E), Upper = NOP + E-bit (0x4000_02FF)
+        // Instr 0: Lower = XGKICK vi00 (op=0x40, op2=0x6C -> shamt=0x1B, funct=0x3C), Upper = NOP + E-bit (0x4000_02FF)
         // Instr 1: delay slot NOP
         const uint vu1Code = 0x1100_8000u;
-        uint xgKickLower = (0x40u << 25) | (0x1Bu << 6) | 0x3Eu;
+        uint xgKickLower = (0x40u << 25) | (0x1Bu << 6) | 0x3Cu;
         uint upperEndNop = 0x4000_02FFu;
         ps2.Bus.Write32(vu1Code + 0, xgKickLower);
         ps2.Bus.Write32(vu1Code + 4, upperEndNop);

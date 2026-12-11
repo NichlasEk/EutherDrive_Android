@@ -84,11 +84,12 @@ internal static class Program
             int iopMmioCount = 0;
             ps2.IopBus.LogMmio = msg =>
             {
-                if (msg.Contains("CDVD") || iopMmioCount < 20)
+                if (msg.Contains("CDVD") || msg.Contains("SIF1 PKT") || iopMmioCount < 20)
                     Console.WriteLine(msg);
                 iopMmioCount++;
             };
             ps2.IopBus.Cdvd.Log = msg => Console.WriteLine(msg);
+            ps2.IopBus.Sio2.Log = msg => Console.WriteLine(msg);
         }
 
         if (trace)
@@ -127,8 +128,15 @@ internal static class Program
         int executed = 0;
         var eeSamples = hotspots ? new Dictionary<uint, int>() : null;
         var iopSamples = hotspots ? new Dictionary<uint, int>() : null;
+        var lastSyscalls = hotspots ? new Queue<string>(20) : null;
         if (hotspots)
         {
+            ps2.Ee.HleSyscallHandler = num =>
+            {
+                if (lastSyscalls!.Count >= 16) lastSyscalls.Dequeue();
+                lastSyscalls.Enqueue($"  syscall 0x{num:X2} pc=0x{ps2.Ee.State.Pc:X8} ra=0x{ps2.Ee.State.ReadGprU32(31):X8} a0=0x{ps2.Ee.State.ReadGprU32(4):X8}");
+                return false;
+            };
             while (executed < maxSteps && ps2.Ee.State.Halted == 0)
             {
                 int ran = ps2.RunInstructions(Math.Min(10000, maxSteps - executed));
@@ -178,7 +186,13 @@ internal static class Program
             Console.WriteLine("  Top IOP PCs (final third):");
             foreach (var kv in iopSamples!.OrderByDescending(k => k.Value).Take(8))
                 Console.WriteLine($"    0x{kv.Key:X8}: {kv.Value} samples");
-            Console.WriteLine($"  GS CSR=0x{(ps2.Gs as EutherEmotion.Core.Video.SoftwareGsRenderer)?.Csr:X} IMR=0x{(ps2.Gs as EutherEmotion.Core.Video.SoftwareGsRenderer)?.Imr:X}");
+            var swGs = ps2.Gs as EutherEmotion.Core.Video.SoftwareGsRenderer;
+            Console.WriteLine($"  GS CSR=0x{swGs?.Csr:X} IMR=0x{swGs?.Imr:X} SIGLBLID=0x{swGs?.SigLblId:X} Signals={swGs?.SignalCount} Finishes={swGs?.FinishCount}");
+            Console.WriteLine($"  VIF1: {ps2.Vif1.DebugState}");
+            Console.WriteLine($"  GV_STATE: 499620=0x{ps2.Bus.Read32(0x499620):X} 499630=0x{ps2.Bus.Read64(0x499630):X} 499638=0x{ps2.Bus.Read64(0x499638):X} 499688=0x{ps2.Bus.Read32(0x499688):X} 4996D0=0x{ps2.Bus.Read32(0x4996D0):X} 4996D8=0x{ps2.Bus.Read32(0x4996D8):X}");
+            Console.WriteLine("  Last EE Syscalls:");
+            foreach (var s in lastSyscalls!)
+                Console.WriteLine(s);
         }
         if (dumpPpm != null)
         {

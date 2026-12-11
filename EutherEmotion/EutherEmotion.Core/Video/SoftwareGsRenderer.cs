@@ -87,6 +87,8 @@ public sealed class SoftwareGsRenderer : IGsRenderer
     private bool _trxActive;
 
     public long PrimitivesDrawn { get; private set; }
+    public long SignalCount { get; private set; }
+    public long FinishCount { get; private set; }
     public Span<byte> Vram => _vram;
 
     public void Reset()
@@ -125,6 +127,8 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         _vCount = 0;
         _trxActive = false;
         PrimitivesDrawn = 0;
+        SignalCount = 0;
+        FinishCount = 0;
     }
 
     public void OnVBlank()
@@ -132,6 +136,14 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         // Set VSINT (bit 3) and toggle FIELD (bit 13) so sceGsSyncV() sees VSync & alternating fields!
         Csr = (Csr | (1ul << 3)) ^ (1ul << 13);
         if ((Imr & (1ul << 11)) == 0)
+            OnGsIrq?.Invoke();
+    }
+
+    private void CheckPendingGsIrq()
+    {
+        // CSR bits 0..4 (SIGNAL, FINISH, HSINT, VSINT, EDWINT) vs IMR mask bits 8..12 (0 = unmasked)
+        ulong active = (Csr & 0x1Ful) & (~(Imr >> 8) & 0x1Ful);
+        if (active != 0)
             OnGsIrq?.Invoke();
     }
 
@@ -167,7 +179,10 @@ public sealed class SoftwareGsRenderer : IGsRenderer
                 if ((value & (1ul << 9)) != 0)
                     Reset();
                 break;
-            case 0x1200_1010: Imr = value; break;
+            case 0x1200_1010:
+                Imr = value;
+                CheckPendingGsIrq();
+                break;
             case 0x1200_1040: BusDir = value; break;
             case 0x1200_1080: SigLblId = value; break;
         }
@@ -243,16 +258,34 @@ public sealed class SoftwareGsRenderer : IGsRenderer
                 break;
             }
 
-            case 0x60: // SIGNAL
-                SigLblId = (SigLblId & 0xFFFF_FFFF_0000_0000ul) | (value & 0xFFFF_FFFFul);
+            case 0x60: // SIGNAL (bits 0..31 = ID, bits 32..63 = IDMSK)
+            {
+                uint id = (uint)value;
+                uint mask = (uint)(value >> 32);
+                uint curId = (uint)SigLblId;
+                uint newId = (curId & ~mask) | (id & mask);
+                SigLblId = (SigLblId & 0xFFFF_FFFF_0000_0000ul) | newId;
                 Csr |= 1ul << 0;
+                SignalCount++;
                 if ((Imr & (1ul << 8)) == 0) OnGsIrq?.Invoke();
                 break;
+            }
 
             case 0x61: // FINISH
                 Csr |= 1ul << 1;
+                FinishCount++;
                 if ((Imr & (1ul << 9)) == 0) OnGsIrq?.Invoke();
                 break;
+
+            case 0x62: // LABEL (bits 0..31 = ID, bits 32..63 = IDMSK)
+            {
+                uint id = (uint)value;
+                uint mask = (uint)(value >> 32);
+                uint curLbl = (uint)(SigLblId >> 32);
+                uint newLbl = (curLbl & ~mask) | (id & mask);
+                SigLblId = (SigLblId & 0x0000_0000_FFFF_FFFFul) | ((ulong)newLbl << 32);
+                break;
+            }
 
             case 0x04: // XYZF2
             case 0x05: // XYZ2

@@ -394,6 +394,7 @@ public sealed unsafe class IopBus
         _sio2InMadr = (addr + totalBytes) & 0x001F_FFFFu;
         _sio2InChcr &= ~(1u << 24);
         RaiseDmaIrq(11);
+        Sio2.NotifyDmaInComplete();
     }
 
     private void RunIopSio2OutDma()
@@ -492,6 +493,8 @@ public sealed unsafe class IopBus
                 _sif1WordsRemaining = (words + 3u) & ~3u;
             }
 
+            uint startAddr = _sif1Addr;
+            uint startWords = _sif1WordsRemaining;
             while (_sif1WordsRemaining > 0 && _sif.TryPopSif1Word(out uint w))
             {
                 Write32(_sif1Addr, w);
@@ -501,6 +504,12 @@ public sealed unsafe class IopBus
 
             if (_sif1WordsRemaining > 0)
                 return; // Wait for EE to push remaining words of this packet
+
+            if (LogMmio != null && startWords >= 4)
+            {
+                uint cid = Read32(startAddr + 8);
+                LogMmio($"[SIF1 PKT] addr=0x{startAddr:X6} words={startWords} w0=0x{Read32(startAddr):X8} cid=0x{cid:X8} w4=0x{Read32(startAddr + 16):X8} w5=0x{Read32(startAddr + 20):X8}");
+            }
 
             if (_sif1End || (_sif1Irq && (_sif1Chcr & 0x4000_0000u) != 0))
             {
