@@ -20,6 +20,7 @@ internal static unsafe class Program
         Run("R5900 128-bit LQ/SQ & MMI SIMD", TestR5900Mmi);
         Run("R5900 Branch delay slots & Branch-Likely", TestBranches);
         Run("R5900 COP0 exceptions & ERET", TestCop0AndExceptions);
+        Run("R5900 COP0 TLBWI KSEG3 (0xFFFF8000) page-table mapping", TestTlbMapping);
         Run("R5900 COP1 single-precision FPU", TestCop1Fpu);
         Run("GIF PATH3 DMA -> Software GS rasterizer & scanout", TestGifAndSoftwareGs);
         Run("VU1 micro-mode XGKICK -> GIF PATH1 -> GS scanout", TestVu1XgKick);
@@ -225,6 +226,20 @@ internal static unsafe class Program
         AssertEq(ps2.Ee.State.ReadGprS32(2), 123, "Exception handler executed");
         AssertEq(ps2.Ee.State.ReadGprS32(3), 55, "ERET resumed after SYSCALL");
         AssertEq((ps2.Ee.State.Cop0[Cop0Reg.Status] & 2u), 0u, "EXL cleared by ERET");
+    }
+
+    private static void TestTlbMapping()
+    {
+        using var ps2 = new Ps2System();
+        // Map KSEG3 0xFFFF_8000 (16 KB even page) -> physical Main RAM 0x0001_0000 via ApplyTlbEntry
+        uint pageMask = 0x0000_6000u; // 16 KB pages
+        uint entryHi = 0xFFFF_8000u;
+        uint entryLo0 = ((0x0001_0000u >> 12) << 6) | 0x06u; // PFN=0x10, Dirty=1, Valid=1
+        ps2.Memory.ApplyTlbEntry(pageMask, entryHi, entryLo0, 0u);
+
+        ps2.Bus.Write32(0xFFFF_8230u, 0xDEADBEEFu);
+        AssertEq(ps2.Bus.Read32(0xFFFF_8230u), 0xDEADBEEFu, "KSEG3 0xFFFF8230 readback");
+        AssertEq(ps2.Bus.Read32(0x8001_0230u), 0xDEADBEEFu, "Physical Main RAM mirror");
     }
 
     private static void TestCop1Fpu()

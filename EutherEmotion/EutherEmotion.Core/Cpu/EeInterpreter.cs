@@ -702,15 +702,22 @@ public sealed unsafe class EeInterpreter
 
     private void WriteTlbEntry(uint idx)
     {
+        uint pageMask = State.Cop0[Cop0Reg.PageMask];
+        uint entryHi = State.Cop0[Cop0Reg.EntryHi];
+        uint entryLo0 = State.Cop0[Cop0Reg.EntryLo0];
+        uint entryLo1 = State.Cop0[Cop0Reg.EntryLo1];
+
         _tlb[idx] = new TlbEntry
         {
-            PageMask = State.Cop0[Cop0Reg.PageMask],
-            EntryHi = State.Cop0[Cop0Reg.EntryHi],
-            EntryLo0 = State.Cop0[Cop0Reg.EntryLo0],
-            EntryLo1 = State.Cop0[Cop0Reg.EntryLo1],
-            Global = (State.Cop0[Cop0Reg.EntryLo0] & State.Cop0[Cop0Reg.EntryLo1] & 1u) != 0,
-            Scratchpad = (State.Cop0[Cop0Reg.EntryLo0] & 0x8000_0000u) != 0
+            PageMask = pageMask,
+            EntryHi = entryHi,
+            EntryLo0 = entryLo0,
+            EntryLo1 = entryLo1,
+            Global = (entryLo0 & entryLo1 & 1u) != 0,
+            Scratchpad = (entryLo0 & 0x8000_0000u) != 0
         };
+
+        Bus.Memory.ApplyTlbEntry(pageMask, entryHi, entryLo0, entryLo1);
     }
 
     private void ExecuteCop1(uint pc, uint instr, int rs, int ft, int fs, int fd, uint funct, short simm)

@@ -131,6 +131,60 @@ public sealed unsafe class EeMemory : IDisposable
         }
     }
 
+    /// <summary>
+    /// Applies an R5900 COP0 TLB entry directly into the 4 KB fastmem ReadPages/WritePages tables
+    /// so both interpreter and JIT support KUSEG/KSEG2/KSEG3 virtual mappings (e.g. 0xFFFF_8000 kernel stack/TCB)
+    /// with zero runtime overhead.
+    /// </summary>
+    public void ApplyTlbEntry(uint pageMask, uint entryHi, uint entryLo0, uint entryLo1)
+    {
+        uint mask = (pageMask & 0x01FF_E000u) | 0x1FFFu;
+        uint halfSize = (mask + 1u) >> 1; // size of each even/odd page in bytes (4 KB .. 16 MB)
+        uint vpn2 = entryHi & ~mask;
+
+        // Scratchpad TLB entry (bit 31 of EntryLo0 = S)
+        if ((entryLo0 & 0x8000_0000u) != 0)
+        {
+            if ((entryLo0 & 2u) != 0) // Valid
+                MapRegion(vpn2, Scratchpad, ScratchpadSize, writable: (entryLo0 & 4u) != 0);
+            return;
+        }
+
+        MapTlbHalf(vpn2, halfSize, entryLo0);
+        MapTlbHalf(vpn2 + halfSize, halfSize, entryLo1);
+    }
+
+    private void MapTlbHalf(uint vaddr, uint byteSize, uint entryLo)
+    {
+        if ((entryLo & 2u) == 0) // V (Valid) bit
+            return;
+
+        // Only update KUSEG (< 0x8000_0000) and KSEG2/KSEG3 (>= 0xC000_0000); never overwrite fixed KSEG0/KSEG1!
+        if (vaddr >= 0x8000_0000u && vaddr < 0xC000_0000u)
+            return;
+
+        uint paddr = ((entryLo >> 6) & 0x000F_FFFFu) << 12;
+        bool writable = (entryLo & 4u) != 0; // D (Dirty/Writable) bit
+
+        if (paddr < (uint)MainRamSize)
+        {
+            int len = (int)Math.Min(byteSize, (uint)MainRamSize - paddr);
+            MapRegion(vaddr, MainRam + paddr, len, writable);
+        }
+        else if (paddr >= 0x1FC0_0000u && paddr < 0x2000_0000u)
+        {
+            uint off = paddr - 0x1FC0_0000u;
+            int len = (int)Math.Min(byteSize, (uint)BiosSize - off);
+            MapRegion(vaddr, Bios + off, len, writable: false);
+        }
+        else if (paddr >= 0x1C00_0000u && paddr < 0x1C20_0000u)
+        {
+            uint off = paddr - 0x1C00_0000u;
+            int len = (int)Math.Min(byteSize, (uint)IopRamSize - off);
+            MapRegion(vaddr, IopRam + off, len, writable);
+        }
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Span<byte> GetMainRamSpan() => new(MainRam, MainRamSize);
 
