@@ -809,6 +809,9 @@ public partial class MainWindow : Window
     {
         if (!string.IsNullOrWhiteSpace(path))
         {
+            if (Ps2Adapter.IsSupportedPath(path))
+                return new Ps2Adapter();
+
             OpticalDiscKind opticalDiscKind = OpticalDiscDetector.Detect(path);
             switch (opticalDiscKind)
             {
@@ -836,8 +839,6 @@ public partial class MainWindow : Window
             return new GbaAdapter();
         if (!string.IsNullOrWhiteSpace(path) && IsN64Rom(path))
             return new N64Adapter();
-        if (!string.IsNullOrWhiteSpace(path) && Ps2Adapter.IsSupportedPath(path))
-            return new Ps2Adapter();
         if (!string.IsNullOrWhiteSpace(path) && EutherDrive.Core.Arcade.Cps1.Cps1DinoAdapter.IsSupportedArchive(path))
             return new EutherDrive.Core.Arcade.Cps1.Cps1DinoAdapter();
         if (!string.IsNullOrWhiteSpace(path) && EutherDrive.Core.Arcade.Cps2.Cps2DdsomAdapter.IsSupportedArchive(path))

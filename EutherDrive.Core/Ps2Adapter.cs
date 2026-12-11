@@ -8,7 +8,7 @@ namespace EutherDrive.Core;
 /// </summary>
 public sealed class Ps2Adapter : IEmulatorCore, IDisposable
 {
-    private readonly Ps2System _system = new();
+    private readonly Ps2System _system = new() { UseJit = false };
     private string? _loadedPath;
     private bool _disposed;
 

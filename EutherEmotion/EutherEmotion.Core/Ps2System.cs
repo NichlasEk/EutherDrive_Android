@@ -249,10 +249,8 @@ public sealed class Ps2System : IDisposable
             if (slice <= 0) slice = 1;
             RunInstructions(slice);
         }
-        // Generate 48 kHz stereo SPU2 audio frame & trigger VBlank Start IRQ
+        // Generate 48 kHz stereo SPU2 audio frame (VBlank IRQs are driven by Scheduler)
         IopBus.Spu2.GenerateFrame();
-        Intc.Raise(EeIrq.VBlankStart);
-        CheckEeInterrupts();
     }
 
     private unsafe void CheckEeInterrupts()
