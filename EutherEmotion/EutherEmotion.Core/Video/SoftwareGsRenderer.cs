@@ -1,3 +1,4 @@
+using System.Runtime.Intrinsics;
 using System.Buffers.Binary;
 using System.Numerics;
 using System.Runtime.InteropServices;
@@ -660,10 +661,19 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private uint ApplyTextureFunction(int ctx, uint tex, byte r, byte g, byte b, byte a)
     {
         uint tfx = _texTfx[ctx];
         uint tcc = _texTcc[ctx];
+        if (tcc != 0 && tfx == 0 && System.Runtime.Intrinsics.X86.Sse2.IsSupported)
+        {
+            var source = Vector128.CreateScalar(tex).AsByte();
+            var color = Vector128.CreateScalar(PackRgba(r, g, b, a)).AsByte();
+            var product = Vector128.WidenLower(source) * Vector128.WidenLower(color);
+            var scaled = (product >> 7).AsInt16();
+            return System.Runtime.Intrinsics.X86.Sse2.PackUnsignedSaturate(scaled, scaled).AsUInt32().ToScalar();
+        }
         byte tr = (byte)(tex & 0xFFu);
         byte tg = (byte)((tex >> 8) & 0xFFu);
         byte tb = (byte)((tex >> 16) & 0xFFu);
@@ -734,6 +744,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void CommitPixel(int ctx, uint baseAddr, int width, int x, int y, uint z, uint srcRgba, bool alphaBlend)
     {
         ulong test = _testReg[ctx];
@@ -753,6 +764,12 @@ public sealed class SoftwareGsRenderer : IGsRenderer
             return;
         }
 
+        CommitPixelGeneral(ctx, baseAddr, width, x, y, z, srcRgba, alphaBlend, test);
+    }
+
+    private void CommitPixelGeneral(int ctx, uint baseAddr, int width, int x, int y, uint z,
+        uint srcRgba, bool alphaBlend, ulong test)
+    {
         bool writeFb = true;
         bool writeZb = (test & (1ul << 16)) != 0 && !_zbufMask[ctx];
         uint zFormat = _zFormat[ctx];
@@ -906,6 +923,20 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         }
     }
 
+    // Solve edge + step * x >= 0 over the row. The bias for the top-left
+    // rule is used for coverage only, never for attribute interpolation.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void ClipEdge(int edge, int step, ref int first, ref int last)
+    {
+        if (edge < 0)
+        {
+            if (step <= 0) last = -1;
+            else first = Math.Max(first, (step - 1 - edge) / step);
+        }
+        else if (step < 0 && edge + last * step < 0)
+            last = Math.Min(last, edge / -step);
+    }
+
     private void DrawTriangle(int ctx, Vertex v0, Vertex v1, Vertex v2)
     {
         int minX = Math.Max(Math.Min(v0.X, Math.Min(v1.X, v2.X)), _scax0[ctx]);
@@ -949,12 +980,32 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         int dy0 = sign * (v1.X - v2.X), dy1 = sign * (v2.X - v0.X);
         int row0 = sign * (int)Edge(v1.X, v1.Y, v2.X, v2.Y, minX, minY);
         int row1 = sign * (int)Edge(v2.X, v2.Y, v0.X, v0.Y, minX, minY);
+        bool indexed = textured && _texPsm[ctx] is 0x13 or 0x14;
+        bool fourBit = _texPsm[ctx] == 0x14;
+        int paletteBase = (int)(_texCsa[ctx] * 16);
+        bool swap = !fourBit && _texCsm[ctx] == 0;
+        bool discardTransparent = (_testReg[ctx] & 0x3FFF) == 0xD;
+        bool ignoreDepth = (_testReg[ctx] & 0x10000) == 0 ||
+            ((_testReg[ctx] & 0x70000) == 0x30000 && _zbufMask[ctx]);
+        // For area <= 2^16 and 32-bit Z, n * area < 2^64. Rounding
+        // 2^64 / area up adds less than 1/area to n / area, so the high
+        // half of the product is the exact quotient. Area one has no interior.
+        ulong depthScale = !flatDepth && !ignoreDepth && area is > 1 and <= 65536
+            ? ulong.MaxValue / (ulong)area + 1 : 0;
+        if (flatColor && !textured && discardTransparent && v2.A == 0) return;
         for (int y = minY; y <= maxY; y++, row0 += dy0, row1 += dy1)
         {
             int e0 = row0, e1 = row1, e2 = (int)area - e0 - e1;
-            for (int x = minX; x <= maxX; x++, e0 += dx0, e1 += dx1, e2 += dx2)
+            int first = 0, last = maxX - minX;
+            ClipEdge(e0 - min0, dx0, ref first, ref last);
+            ClipEdge(e1 - min1, dx1, ref first, ref last);
+            ClipEdge(e2 - min2, dx2, ref first, ref last);
+            if (first > last) continue;
+            e0 += first * dx0;
+            e1 += first * dx1;
+            e2 += first * dx2;
+            for (int x = minX + first; x <= minX + last; x++, e0 += dx0, e1 += dx1, e2 += dx2)
             {
-                if (((e0 - min0) | (e1 - min1) | (e2 - min2)) < 0) continue;
                 long w0 = e0, w1 = e1, w2 = e2;
                 uint srcRgba = color;
                 byte r = v2.R, g = v2.G, b = v2.B, a = v2.A;
@@ -996,11 +1047,27 @@ public sealed class SoftwareGsRenderer : IGsRenderer
                         u = (int)(s * _texWidth[ctx]);
                         v = (int)(t * _texHeight[ctx]);
                     }
-                    uint tex = SampleTexture32(ctx, u, v);
+                    uint tex;
+                    if (indexed)
+                    {
+                        u = Math.Clamp(u, 0, _texWidth[ctx] - 1);
+                        v = Math.Clamp(v, 0, _texHeight[ctx] - 1);
+                        int idx = fourBit ? ReadVramPixel4(_texBase[ctx], _texBufWidth[ctx], u, v)
+                                          : ReadVramPixel8(_texBase[ctx], _texBufWidth[ctx], u, v);
+                        if (swap) idx = (idx & ~0x18) | ((idx & 8) << 1) | ((idx & 16) >> 1);
+                        tex = _clutCache[(idx + paletteBase) & 255];
+                    }
+                    else tex = SampleTexture32(ctx, u, v);
                     srcRgba = ApplyTextureFunction(ctx, tex, r, g, b, a);
                 }
 
-                uint z = flatDepth ? v2.Z : (uint)((w0 * v0.Z + w1 * v1.Z + w2 * v2.Z) / area);
+                if (discardTransparent && srcRgba < 0x01000000) continue;
+                uint z = v2.Z;
+                if (!flatDepth && !ignoreDepth)
+                {
+                    ulong n = (ulong)(w0 * v0.Z + w1 * v1.Z + w2 * v2.Z);
+                    z = depthScale != 0 ? (uint)Math.BigMul(n, depthScale, out _) : (uint)(n / (ulong)area);
+                }
                 CommitPixel(ctx, baseAddr, width, x, y, z, srcRgba, alphaBlend);
             }
         }
@@ -1184,13 +1251,9 @@ public sealed class SoftwareGsRenderer : IGsRenderer
             byte r = (byte)(BgColor & 0xFFu);
             byte g = (byte)((BgColor >> 8) & 0xFFu);
             byte b = (byte)((BgColor >> 16) & 0xFFu);
-            for (int i = 0; i < _frameBuffer.Length; i += 4)
-            {
-                _frameBuffer[i] = b;
-                _frameBuffer[i + 1] = g;
-                _frameBuffer[i + 2] = r;
-                _frameBuffer[i + 3] = 0xFF;
-            }
+            uint bgra = 0xFF000000u | ((uint)r << 16) | ((uint)g << 8) | b;
+            if (!BitConverter.IsLittleEndian) bgra = BinaryPrimitives.ReverseEndianness(bgra);
+            MemoryMarshal.Cast<byte, uint>(_frameBuffer).Fill(bgra);
             return _frameBuffer;
         }
 
@@ -1215,6 +1278,11 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         // Scanout typically uses 640-wide 32-bit pages with no X scaling.
         if (!is16Bit && srcWidth == width && BitConverter.IsLittleEndian)
         {
+            if ((dbx & 7) == 0 && Vector128.IsHardwareAccelerated)
+            {
+                ScanoutBlocks(baseAddr, fbw, dbx, dby, srcHeight);
+                return _frameBuffer;
+            }
             var pixels = MemoryMarshal.Cast<byte, uint>(_frameBuffer);
             var vram = MemoryMarshal.Cast<byte, uint>(_vram);
             for (int y = 0; y < height; y++)
@@ -1257,6 +1325,30 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         }
 
         return _frameBuffer;
+    }
+
+    private void ScanoutBlocks(uint start, int stride, int left, int top, int srcHeight)
+    {
+        // A PSMCT32 block stores each row as four pairs 16 bytes apart.
+        // The aligned 8-pixel group stays inside one 256-byte block even
+        // when adjacent pages wrap around the end of VRAM.
+        var pairs = MemoryMarshal.Cast<byte, ulong>(_vram);
+        var output = MemoryMarshal.Cast<byte, Vector128<uint>>(_frameBuffer);
+        var shuffle = Vector128.Create((byte)2, 1, 0, 3, 6, 5, 4, 7, 10, 9, 8, 11, 14, 13, 12, 15);
+        var alpha = Vector128.Create(0xFF000000u);
+        int dst = 0;
+        for (int y = 0; y < DefaultHeight; y++)
+        {
+            int sy = top + y * srcHeight / DefaultHeight;
+            for (int x = 0; x < DefaultWidth; x += 8)
+            {
+                int i = (int)(GsLayout.Address(start, stride, left + x, sy) >> 3);
+                var lo = Vector128.Create(pairs[i], pairs[i + 2]);
+                var hi = Vector128.Create(pairs[i + 4], pairs[i + 6]);
+                output[dst++] = Vector128.Shuffle(lo.AsByte(), shuffle).AsUInt32() | alpha;
+                output[dst++] = Vector128.Shuffle(hi.AsByte(), shuffle).AsUInt32() | alpha;
+            }
+        }
     }
 
     public void Dispose()

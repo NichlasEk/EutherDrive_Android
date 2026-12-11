@@ -117,7 +117,7 @@ public sealed unsafe class EeInterpreter
         State.NextPc = pc + 8;
         _pcOverridden = false;
 
-        ExecuteInstruction(pc, instr);
+        if (instr != 0) ExecuteInstruction(pc, instr);
 
         // Enforce $zero == 0
         State.Gpr[0] = 0;
@@ -184,20 +184,15 @@ public sealed unsafe class EeInterpreter
 
     private void ExecuteInstruction(uint pc, uint instr)
     {
-        if (instr == 0) return; // NOP fast path
-
         uint op = instr >> 26;
         int rs = (int)((instr >> 21) & 0x1F);
         int rt = (int)((instr >> 16) & 0x1F);
-        int rd = (int)((instr >> 11) & 0x1F);
-        int shamt = (int)((instr >> 6) & 0x1F);
-        uint funct = instr & 0x3F;
         short simm = (short)(instr & 0xFFFF);
         uint uimm = instr & 0xFFFF;
 
         switch (op)
         {
-            case 0x00: ExecuteSpecial(pc, instr, rs, rt, rd, shamt, funct); break;
+            case 0x00: ExecuteSpecial(pc, instr, rs, rt); break;
             case 0x01: ExecuteRegImm(pc, rs, rt, simm); break;
 
             case 0x02: // J
@@ -257,8 +252,8 @@ public sealed unsafe class EeInterpreter
                 State.WriteGprS32(rt, (int)(uimm << 16));
                 break;
 
-            case 0x10: ExecuteCop0(pc, instr, rs, rt, rd, funct); break;
-            case 0x11: ExecuteCop1(pc, instr, rs, rt, rd, shamt, funct, simm); break;
+            case 0x10: ExecuteCop0(pc, instr, rs, rt); break;
+            case 0x11: ExecuteCop1(pc, instr, rs, rt); break;
             case 0x12: // COP2 (VU0 macro mode)
                 Vu0.ExecuteMacro(instr, ref State);
                 break;
@@ -324,7 +319,7 @@ public sealed unsafe class EeInterpreter
                 break;
             }
 
-            case 0x1C: ExecuteMmi(pc, instr, rs, rt, rd, shamt, funct); break;
+            case 0x1C: ExecuteMmi(pc, instr, rs, rt); break;
 
             case 0x1E: // LQ (128-bit load)
             {
@@ -437,8 +432,11 @@ public sealed unsafe class EeInterpreter
         }
     }
 
-    private void ExecuteSpecial(uint pc, uint instr, int rs, int rt, int rd, int shamt, uint funct)
+    private void ExecuteSpecial(uint pc, uint instr, int rs, int rt)
     {
+        int rd = (int)((instr >> 11) & 0x1F);
+        int shamt = (int)((instr >> 6) & 0x1F);
+        uint funct = instr & 0x3F;
         switch (funct)
         {
             case 0x00: State.WriteGprS32(rd, (int)(State.ReadGprU32(rt) << shamt)); break;                         // SLL
@@ -642,8 +640,10 @@ public sealed unsafe class EeInterpreter
         }
     }
 
-    private void ExecuteCop0(uint pc, uint instr, int rs, int rt, int rd, uint funct)
+    private void ExecuteCop0(uint pc, uint instr, int rs, int rt)
     {
+        int rd = (int)((instr >> 11) & 0x1F);
+        uint funct = instr & 0x3F;
         switch (rs)
         {
             case 0x00: // MFC0
@@ -759,8 +759,12 @@ public sealed unsafe class EeInterpreter
         Bus.Memory.ApplyTlbEntry(pageMask, entryHi, entryLo0, entryLo1);
     }
 
-    private void ExecuteCop1(uint pc, uint instr, int rs, int ft, int fs, int fd, uint funct, short simm)
+    private void ExecuteCop1(uint pc, uint instr, int rs, int ft)
     {
+        int fs = (int)((instr >> 11) & 0x1F);
+        int fd = (int)((instr >> 6) & 0x1F);
+        uint funct = instr & 0x3F;
+        short simm = (short)instr;
         switch (rs)
         {
             case 0x00: // MFC1
@@ -837,8 +841,11 @@ public sealed unsafe class EeInterpreter
         }
     }
 
-    private void ExecuteMmi(uint pc, uint instr, int rs, int rt, int rd, int shamt, uint funct)
+    private void ExecuteMmi(uint pc, uint instr, int rs, int rt)
     {
+        int rd = (int)((instr >> 11) & 0x1F);
+        int shamt = (int)((instr >> 6) & 0x1F);
+        uint funct = instr & 0x3F;
         switch (funct)
         {
             case 0x00: // MADD

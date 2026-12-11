@@ -368,3 +368,60 @@ Ett nytt prov med slutbygget och `--threaded-gs` tog 76,83 s till
 12 miljarder instruktioner. Alla åtta bilder matchade den synkrona
 referenskörningen. En ren export av PS2-projektet byggde med noll
 varningar och noll fel och klarade alla 44 tester.
+
+## 2026-12-11 – Bildtider på första banan i Gradius V
+
+Jag mätte samma adaptersekvens på Linux x64 med `perf record -e cycles:u
+-F 249` och `DOTNET_PerfMapEnabled=1`. I baslinjen från `03ecf4b0` stod
+DrawTriangle för 30,2 %, CommitPixel för 15,0 % och SampleTexture32 för
+8,1 % av proverna efter bildruta 2 000, räknat över båda trådarna.
+
+För att upprepa adaptertestet, ladda ISO:n i Ps2Adapter och starta
+tidtagningen direkt efter LoadRom. Använd följande knappintervall med
+nollbaserat bildindex, inklusive första och exklusive sista index.
+
+| Knapp | Intervall |
+|---|---|
+| Vänster | 427–437 |
+| Start | 875–883, 1 119–1 127, 1 383–1 391 |
+| Kryss | 458–468, 1 607–1 615, 1 831–1 839, 2 055–2 063, 2 258–2 266 |
+
+Sätt knappstatus före varje RunFrame. Läs hela ljudbufferten och anropa
+GetFrameBuffer efter varje bildruta. Spara BGRA, antal XGKICK, antal
+ljudvärden skilda från noll och maximal absolut amplitud var hundrade
+bildruta. Jämför bilderna bytevis. Bildnumren i resultattabellen räknar
+antal avslutade RunFrame från 1.
+
+Första ändringen begränsar varje triangelrad till pixlarna innanför
+kanterna. Den förenklar uppslag för PSMT8 och PSMT4, använder SSE2 för
+RGBA-modulering där det stöds och läser grupper om åtta pixlar vid
+justerad 32-bitars bildutläsning. Andra ändringen flyttar avkodningen
+av vissa EE-instruktionsfält till de instruktioner som använder dem
+och använder heltalsmultiplikation för exakt djupinterpolering när
+triangelns dubbla area ligger mellan 2 och 65 536.
+
+| Adapter i Release | Bildruta 1–2 000 | Bildruta 2 001–2 500 | Totalt |
+|---|---:|---:|---:|
+| 03ecf4b0 | 84,59 s | 29,84 s | 114,43 s |
+| Första ändringen | 77,70 s | 24,90 s | 102,60 s |
+| Båda ändringarna | 77,68 s | 24,60 s | 102,28 s |
+
+De sista 500 bildrutorna tog cirka 18 % kortare tid än i baslinjen.
+Det motsvarar 20,3 emulerade bildrutor per sekund, cirka 34 % av
+60 Hz. Skillnaden mellan de två nya versionerna är liten. Andra
+tester kördes delvis samtidigt och varje variant mättes en gång,
+så det går inte att särskilja den andra ändringens effekt från
+normal variation. Alla 25 kontrollbilder, XGKICK och ljudmätvärden
+matchade baslinjen i båda fallen. Det är ingen kontroll av varje
+ljudsample eller av hur bilden presenteras i UI-fönstret.
+
+Det separata headless-provet med fast klocka och separat GS-tråd tog
+67,96 s till 12 miljarder instruktioner, cirka 60 % av realtid över
+hela sekvensen. Alla åtta PPM-filer matchade förra slutbygget bytevis.
+Slutvärdena var 894 032 XGKICK, 2 719 582 GS-primitiver och Halted=0.
+
+En ren export av EutherEmotion byggde utan varningar eller fel.
+Alla 48 tester passerade även i separata körningar med
+`DOTNET_EnableHWIntrinsic=0` respektive `1`. Nya tester jämför
+triangeltäckning med kanttester per pixel, Z32 med heltalsdivision,
+palettfärger med skalär modulering och bildutläsning över VRAM-gränsen.

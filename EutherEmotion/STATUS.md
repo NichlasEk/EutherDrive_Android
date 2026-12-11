@@ -2,7 +2,7 @@
 
 **Senast uppdaterad:** 2026-12-11  
 **Branch:** `main`  
-**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **44/44** enhetstester gröna.
+**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **48/48** enhetstester gröna.
 
 ---
 
@@ -10,7 +10,7 @@
 
 - **PS2 BIOS (`ps2-0160a-20010427.bin`):** Bootar hela Sony-kerneln, initierar 32 MB RDRAM, TLB/KSEG3, IOP, SIF, SPU2, CDVD och startar `OSDSYS` med **ren, korrekt 4:3-bild live i `EutherDrive.UI`** ("Sony Computer Entertainment" + glödande ljuspunkter med korrekt interlace-scanout och `ALPHA_1/2`-blending).
 - **Gradius V (SLUS_207.12)** visar minneskortsdialogen i 640×448 med EE-tolken. Med skriptad handkontroll går det att passera titelskärmen, huvudmenyn och spelarvalet. Första banan visar nu skeppet, fiender och en rullande bakgrund. Skriptad styrning flyttar skeppet och långtestet når 720 poäng. Spelet går fortfarande långsammare än realtid. Testet använder en ISO med 2048 byte per sektor och amerikansk BIOS 0160a från 2001-04-27. Se [körprotokollet](EXPERIMENT.md) för begränsningar och reproduktion.
-- **Prestanda i Gradius V** förbättrades från 178 till 82 sekunder för 12 miljarder EE-instruktioner med separat GS-tråd, cirka 49 % av realtid över hela testet. Ps2Adapter använder den nya tråden. I adaptertestet tog de sista 500 bildrutorna 28,54 s jämfört med 38,37 s med synkron GS. Alla 25 kontrollbilder matchade.
+- **Prestanda i Gradius V** med separat GS-tråd på Linux x64 nådde cirka 60 % av realtid i headless-provet inklusive uppstart och menyer. I Ps2Adapter tog 500 bildrutor på första banan 24,60 s mot tidigare 29,84 s, cirka 20,3 emulerade bildrutor/s. Alla 25 kontrollbilder matchade. Se [mätningarna](EXPERIMENT.md).
 - **EutherDrive-integration:** `Ps2Adapter` är kopplad i `EutherDrive.Core` och `EutherDrive.UI` med stöd för `.elf`, `.iso` (med automatisk BIOS-detektering) och 4 MB PS2 BIOS `.bin`.
 
 ---
@@ -32,7 +32,7 @@
 ## Nästa steg (när vi fortsätter)
 
 1. **Gradius V och GS**
-   Profilera bildtider under själva spelet på första banan och kontrollera återstående texturfel. Se [senaste körningarna](EXPERIMENT.md).
+   Mät bildtider i ett öppet UI-fönster och kontrollera återstående texturfel på första banan. Se [senaste körningarna](EXPERIMENT.md).
    Sidlayouten för PSMCT32, PSMCT16, PSMCT16S, PSMT8 och PSMT4 har kontrollerats.
    Trianglar använder perspektivkorrekta texturkoordinater. Kontroll av paletter och noggrann VU-timing återstår.
 2. **Prestanda & JIT:**

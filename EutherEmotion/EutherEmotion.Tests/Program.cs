@@ -520,6 +520,124 @@ internal static unsafe class Program
         foreach (ulong word in data) gs.WriteInternalRegister(0x54, word);
     }
 
+    private static void TestTriangleDepth()
+    {
+        using var gs = new Core.Video.SoftwareGsRenderer();
+        gs.Reset();
+        gs.WriteInternalRegister(0x4E, 0x100); // Z32 at 2 MiB
+        gs.WriteInternalRegister(0x47, 0x3000D); // Alpha > 0, depth always
+        const int address = 0x20180C; // Z32 at (1,1)
+        var rng = new Random(191);
+        foreach (var (w, h) in new[] { (3, 4), (255, 257), (256, 256), (257, 256), (4095, 4095) })
+        {
+            gs.WriteInternalRegister(0x40, (4ul << 16) | (4ul << 48));
+            for (int i = 0; i < 250; i++)
+            {
+                ulong a = i == 0 ? uint.MaxValue : (uint)rng.NextInt64(1L << 32);
+                ulong b = i == 0 ? a : (uint)rng.NextInt64(1L << 32);
+                ulong c = i == 0 ? a - 1 : (uint)rng.NextInt64(1L << 32);
+                gs.WriteInternalRegister(0, 3);
+                gs.WriteInternalRegister(1, 0x80000000);
+                gs.WriteInternalRegister(5, a << 32);
+                gs.WriteInternalRegister(5, (b << 32) | ((ulong)(uint)w << 4));
+                gs.WriteInternalRegister(5, (c << 32) | ((ulong)(uint)h << 20));
+                ulong area = (uint)(w * h);
+                uint expected = (uint)(((area - (uint)(w + h)) * a + (uint)h * b + (uint)w * c) / area);
+                AssertEq(BinaryPrimitives.ReadUInt32LittleEndian(gs.Vram.Slice(address)), expected, "Exact Z32 interpolation");
+            }
+        }
+    }
+
+    private static void TestTriangleCoverage()
+    {
+        using var gs = new Core.Video.SoftwareGsRenderer();
+        gs.Reset();
+        var rng = new Random(794);
+        gs.WriteInternalRegister(0x40, 4 | (60ul << 16) | (3ul << 32) | (61ul << 48));
+        gs.WriteInternalRegister(0x18, (32ul << 4) | (32ul << 36));
+        var expected = new byte[64 * 64];
+        var vx = new int[3];
+        var vy = new int[3];
+        for (int n = 1; n <= 200; n++)
+        {
+            gs.WriteInternalRegister(0, 3);
+            gs.WriteInternalRegister(1, (uint)n);
+            for (int i = 0; i < 3; i++)
+            {
+                vx[i] = rng.Next(-32, 96);
+                vy[i] = rng.Next(-32, 96);
+                gs.WriteInternalRegister(5, (uint)(((vx[i] + 32) << 4) | ((vy[i] + 32) << 20)));
+            }
+            int Cross(int i, int j, int x, int y) =>
+                (x - vx[i]) * (vy[j] - vy[i]) - (y - vy[i]) * (vx[j] - vx[i]);
+            int sign = Math.Sign(Cross(0, 1, vx[2], vy[2]));
+            if (sign == 0) continue;
+            bool Inside(int i, int j, int x, int y)
+            {
+                int edge = sign * Cross(i, j, x, y);
+                if (edge != 0) return edge > 0;
+                return vy[i] == vy[j] ? sign * (vx[j] - vx[i]) < 0 : sign * (vy[j] - vy[i]) > 0;
+            }
+            for (int y = 3; y <= 61; y++)
+            for (int x = 4; x <= 60; x++)
+                if (Inside(0, 1, x, y) && Inside(1, 2, x, y) && Inside(2, 0, x, y))
+                    expected[y * 64 + x] = (byte)n;
+            var frame = gs.GetFrameBufferBgra32(out _, out _, out int stride);
+            for (int y = 0; y < 64; y++)
+            for (int x = 0; x < 64; x++)
+                if (frame[y * stride + x * 4 + 2] != expected[y * 64 + x])
+                    throw new Exception($"Coverage mismatch on triangle {n} at {x},{y}");
+        }
+    }
+
+    private static void TestTextureModulation()
+    {
+        using var gs = new Core.Video.SoftwareGsRenderer();
+        gs.Reset();
+        var rng = new Random(915);
+        foreach (ulong psm in new ulong[] { 0x13, 0x14 })
+        for (int i = 0; i < 256; i++)
+        {
+            uint tex = (uint)rng.NextInt64(1L << 32);
+            uint color = (uint)rng.NextInt64(1L << 32);
+            // Index 8 selects entry 16 in CSM1 for PSMT8, entry 8 for PSMT4.
+            // Both are at (0,1) in the source palette.
+            gs.Vram[0x100000] = 8;
+            BinaryPrimitives.WriteUInt32LittleEndian(gs.Vram.Slice(0x120008), tex);
+            gs.WriteInternalRegister(6, 0x1000 | (2ul << 14) | (psm << 20) |
+                (1ul << 34) | (0x1200ul << 37) | (5ul << 56) | (1ul << 61));
+            gs.WriteInternalRegister(0, 0x13);
+            gs.WriteInternalRegister(1, color);
+            gs.WriteInternalRegister(5, 0);
+            gs.WriteInternalRegister(5, 4ul << 4);
+            gs.WriteInternalRegister(5, 4ul << 20);
+            for (int channel = 0; channel < 4; channel++)
+            {
+                int shift = channel * 8;
+                uint modulated = ((tex >> shift) & 255) * ((color >> shift) & 255) >> 7;
+                AssertEq(gs.Vram[12 + channel], (byte)Math.Min(255u, modulated), "Indexed RGBA modulation");
+            }
+        }
+    }
+
+    private static void TestScanoutBlocks()
+    {
+        using var gs = new Core.Video.SoftwareGsRenderer();
+        gs.Reset();
+        new Random(967).NextBytes(gs.Vram);
+        gs.WritePrivilegedRegister(0x12000000, 1);
+        // Start on the last page, wrap VRAM and scale 224 source rows to 448.
+        gs.WritePrivilegedRegister(0x12000080, 223ul << 44);
+        const ulong fb = 511 | (11ul << 9) | (5ul << 43);
+        gs.WritePrivilegedRegister(0x12000070, fb | (7ul << 32));
+        var scalar = gs.GetFrameBufferBgra32(out _, out int height, out int stride).ToArray();
+        gs.WritePrivilegedRegister(0x12000070, fb | (8ul << 32));
+        var aligned = gs.GetFrameBufferBgra32(out _, out _, out _);
+        for (int y = 0; y < height; y++)
+            Assert(aligned.Slice(y * stride, stride - 4).SequenceEqual(
+                scalar.AsSpan(y * stride + 4, stride - 4)), $"Scanout row {y}");
+    }
+
     private static void TestGsLayout()
     {
         using var gs = new Core.Video.SoftwareGsRenderer();
@@ -568,6 +686,10 @@ internal static unsafe class Program
         Run("GS depth blocks and alias fallback", TestGsDepthBlocks);
         Run("GS source alpha matches channel arithmetic", TestGsBlend);
         Run("GS aligned block fills match individual pixels", TestGsBlockFill);
+        Run("GS exact Z32 interpolation around reciprocal cutoff", TestTriangleDepth);
+        Run("GS clipped triangle coverage against per-pixel edges", TestTriangleCoverage);
+        Run("GS indexed texture modulation and saturation", TestTextureModulation);
+        Run("GS aligned scanout, scaling and VRAM wrap", TestScanoutBlocks);
         Run("GS physical page, block and column addresses", TestGsLayout);
         Run("GS RGB24 stream and high indexed lanes", TestGsPackedTransfer);
         Run("EE QFSRV all byte alignments and PPACB decode", TestQfsrv);
