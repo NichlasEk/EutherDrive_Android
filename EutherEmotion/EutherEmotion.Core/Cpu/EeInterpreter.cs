@@ -1025,6 +1025,14 @@ public sealed unsafe class EeInterpreter
                     SatSubU16(ah.GetElement(6), bh.GetElement(6)), SatSubU16(ah.GetElement(7), bh.GetElement(7))).AsUInt32());
                 break;
             }
+            case 0x16: // PEXTUH (interleave upper 4 halfwords of rt and rs)
+            {
+                var ah = a.AsUInt16(); var bh = b.AsUInt16();
+                State.WriteGpr128(rd, Vector128.Create(
+                    bh.GetElement(4), ah.GetElement(4), bh.GetElement(5), ah.GetElement(5),
+                    bh.GetElement(6), ah.GetElement(6), bh.GetElement(7), ah.GetElement(7)).AsUInt32());
+                break;
+            }
             case 0x18: // PADDUB (unsigned saturating 8-bit add)
             {
                 var ab = a.AsByte(); var bb = b.AsByte();
@@ -1045,6 +1053,30 @@ public sealed unsafe class EeInterpreter
                 {
                     int s = ab.GetElement(i) - bb.GetElement(i);
                     tmp[i] = (byte)(s < 0 ? 0 : s);
+                }
+                State.WriteGpr128(rd, Vector128.Load((uint*)tmp));
+                break;
+            }
+            case 0x1A: // PEXTUB (interleave upper 8 bytes of rt and rs)
+            {
+                var ab = a.AsByte(); var bb = b.AsByte();
+                byte* tmp = stackalloc byte[16];
+                for (int i = 0; i < 8; i++)
+                {
+                    tmp[i * 2] = bb.GetElement(8 + i);
+                    tmp[i * 2 + 1] = ab.GetElement(8 + i);
+                }
+                State.WriteGpr128(rd, Vector128.Load((uint*)tmp));
+                break;
+            }
+            case 0x1B: // PPACB (pack low byte of each halfword in rt -> 0..7, rs -> 8..15)
+            {
+                var ah = a.AsUInt16(); var bh = b.AsUInt16();
+                byte* tmp = stackalloc byte[16];
+                for (int i = 0; i < 8; i++)
+                {
+                    tmp[i] = (byte)(bh.GetElement(i) & 0xFFu);
+                    tmp[8 + i] = (byte)(ah.GetElement(i) & 0xFFu);
                 }
                 State.WriteGpr128(rd, Vector128.Load((uint*)tmp));
                 break;

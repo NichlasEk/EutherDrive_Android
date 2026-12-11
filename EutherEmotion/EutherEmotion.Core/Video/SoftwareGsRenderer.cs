@@ -44,7 +44,17 @@ public sealed class SoftwareGsRenderer : IGsRenderer
     private readonly int[] _texHeight = [64, 64];
     private readonly int[] _texBufWidth = [64, 64];
     private readonly uint[] _texPsm = new uint[2];
+    private readonly uint[] _texTfx = new uint[2];
+    private readonly uint[] _texTcc = new uint[2];
+    private readonly uint[] _texCbp = new uint[2];
+    private readonly uint[] _texCpsm = new uint[2];
+    private readonly uint[] _texCsm = new uint[2];
+    private readonly uint[] _texCsa = new uint[2];
+    private readonly uint[] _clutCache = new uint[256];
     private readonly ulong[] _alphaReg = [0x44, 0x44];
+    private readonly ulong[] _testReg = new ulong[2];
+    private readonly uint[] _zbufBase = new uint[2];
+    private readonly bool[] _zbufMask = new bool[2];
     private readonly int[] _xyOffX = new int[2];     // 12.4 fixed point
     private readonly int[] _xyOffY = new int[2];
     private readonly int[] _scax0 = [0, 0];
@@ -56,6 +66,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
     private struct Vertex
     {
         public int X, Y;
+        public uint Z;
         public int U, V;
         public float S, T;
         public byte R, G, B, A;
@@ -101,6 +112,10 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         _fbPsm[0] = _fbPsm[1] = 0;
         _fbMask[0] = _fbMask[1] = 0;
         _alphaReg[0] = _alphaReg[1] = 0x44; // Default (Cs - Cd) * As + Cd
+        _testReg[0] = _testReg[1] = 0;
+        _zbufBase[0] = _zbufBase[1] = 0;
+        _zbufMask[0] = _zbufMask[1] = true; // Disabled until ZBUF is configured
+        Array.Clear(_clutCache);
         _xyOffX[0] = _xyOffX[1] = 0;
         _xyOffY[0] = _xyOffY[1] = 0;
         _scax0[0] = _scax0[1] = 0;
@@ -197,6 +212,15 @@ public sealed class SoftwareGsRenderer : IGsRenderer
                 int th = (int)((value >> 30) & 0xFu);
                 _texWidth[ctx] = 1 << Math.Min(tw, 10);
                 _texHeight[ctx] = 1 << Math.Min(th, 10);
+                _texTcc[ctx] = (uint)((value >> 34) & 1u);
+                _texTfx[ctx] = (uint)((value >> 35) & 3u);
+                _texCbp[ctx] = (uint)((value >> 37) & 0x3FFFu) * 256u;
+                _texCpsm[ctx] = (uint)((value >> 51) & 0xFu);
+                _texCsm[ctx] = (uint)((value >> 55) & 1u);
+                _texCsa[ctx] = (uint)((value >> 56) & 0x1Fu);
+                uint cld = (uint)((value >> 61) & 7u);
+                if (cld != 0)
+                    LoadClut(ctx);
                 break;
             }
 
@@ -204,6 +228,20 @@ public sealed class SoftwareGsRenderer : IGsRenderer
             case 0x43: // ALPHA_2
                 _alphaReg[reg - 0x42] = value;
                 break;
+
+            case 0x47: // TEST_1
+            case 0x48: // TEST_2
+                _testReg[reg - 0x47] = value;
+                break;
+
+            case 0x4E: // ZBUF_1
+            case 0x4F: // ZBUF_2
+            {
+                int ctx = reg - 0x4E;
+                _zbufBase[ctx] = (uint)(value & 0x1FFu) * 8192u;
+                _zbufMask[ctx] = ((value >> 32) & 1ul) != 0;
+                break;
+            }
 
             case 0x60: // SIGNAL
                 SigLblId = (SigLblId & 0xFFFF_FFFF_0000_0000ul) | (value & 0xFFFF_FFFFul);
@@ -296,22 +334,83 @@ public sealed class SoftwareGsRenderer : IGsRenderer
 
     private void WriteHostToLocal64(ulong data)
     {
-        if (_dpsm == 0 || _dpsm == 1) // PSMCT32 / PSMCT24
+        switch (_dpsm)
         {
-            for (int i = 0; i < 2 && _trxActive; i++)
+            case 0x00: // PSMCT32
+            case 0x01: // PSMCT24
+                for (int i = 0; i < 2 && _trxActive; i++)
+                {
+                    uint px = (uint)(data >> (i * 32));
+                    if (_dpsm == 0x01) px = (px & 0x00FF_FFFFu) | 0x8000_0000u;
+                    WriteVramPixel32(_dbp, _dbw, _dsax + _trxX, _dsay + _trxY, px);
+                    AdvanceTrx();
+                }
+                break;
+
+            case 0x02: // PSMCT16
+            case 0x0A: // PSMCT16S
+                for (int i = 0; i < 4 && _trxActive; i++)
+                {
+                    ushort px16 = (ushort)(data >> (i * 16));
+                    WriteVramPixel16(_dbp, _dbw, _dsax + _trxX, _dsay + _trxY, px16);
+                    AdvanceTrx();
+                }
+                break;
+
+            case 0x13: // PSMT8 (8-bit indexed, 8 pixels per 64-bit word)
+                for (int i = 0; i < 8 && _trxActive; i++)
+                {
+                    byte idx = (byte)(data >> (i * 8));
+                    WriteVramPixel8(_dbp, _dbw, _dsax + _trxX, _dsay + _trxY, idx);
+                    AdvanceTrx();
+                }
+                break;
+
+            case 0x14: // PSMT4 (4-bit indexed, 16 pixels per 64-bit word)
+                for (int i = 0; i < 16 && _trxActive; i++)
+                {
+                    byte idx = (byte)((data >> (i * 4)) & 0xFu);
+                    WriteVramPixel4(_dbp, _dbw, _dsax + _trxX, _dsay + _trxY, idx);
+                    AdvanceTrx();
+                }
+                break;
+
+            default: // Fallback: 32-bit words
+                for (int i = 0; i < 2 && _trxActive; i++)
+                {
+                    uint px = (uint)(data >> (i * 32));
+                    WriteVramPixel32(_dbp, _dbw, _dsax + _trxX, _dsay + _trxY, px);
+                    AdvanceTrx();
+                }
+                break;
+        }
+    }
+
+    private void LoadClut(int ctx)
+    {
+        uint cbp = _texCbp[ctx];
+        uint cpsm = _texCpsm[ctx];
+        uint csa = _texCsa[ctx];
+        int count = _texPsm[ctx] is 0x14 or 0x24 or 0x2C ? 16 : 256;
+        int offsetEntries = (int)(csa * 16u);
+
+        if (cpsm is 0x02 or 0x0A) // 16-bit CLUT
+        {
+            for (int i = 0; i < count; i++)
             {
-                uint px = (uint)(data >> (i * 32));
-                WriteVramPixel32(_dbp, _dbw, _dsax + _trxX, _dsay + _trxY, px);
-                AdvanceTrx();
+                int dstIdx = (offsetEntries + i) & 0xFF;
+                uint addr = (cbp + (uint)(i * 2)) & (VramSize - 2u);
+                ushort px16 = (ushort)(_vram[addr] | (_vram[addr + 1] << 8));
+                _clutCache[dstIdx] = ExpandRgb5551(px16);
             }
         }
-        else // 16-bit PSMCT16
+        else // 32-bit CLUT (PSMCT32)
         {
-            for (int i = 0; i < 4 && _trxActive; i++)
+            for (int i = 0; i < count; i++)
             {
-                ushort px16 = (ushort)(data >> (i * 16));
-                WriteVramPixel32(_dbp, _dbw, _dsax + _trxX, _dsay + _trxY, ExpandRgb5551(px16));
-                AdvanceTrx();
+                int dstIdx = (offsetEntries + i) & 0xFF;
+                uint addr = (cbp + (uint)(i * 4)) & (VramSize - 4u);
+                _clutCache[dstIdx] = (uint)(_vram[addr] | (_vram[addr + 1] << 8) | (_vram[addr + 2] << 16) | (_vram[addr + 3] << 24));
             }
         }
     }
@@ -338,6 +437,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         {
             X = (rawX - _xyOffX[ctx]) >> 4,
             Y = (rawY - _xyOffY[ctx]) >> 4,
+            Z = (uint)(xyz >> 32),
             U = _curU,
             V = _curV,
             S = _curQ != 0f ? _curS / _curQ : _curS,
@@ -430,15 +530,33 @@ public sealed class SoftwareGsRenderer : IGsRenderer
                 {
                     int u = (v0.U + (v1.U - v0.U) * (x - x0) / spanX) >> 4;
                     int v = (v0.V + (v1.V - v0.V) * (y - y0) / spanY) >> 4;
-                    srcRgba = SampleTexture32(ctx, u, v);
+                    uint tex = SampleTexture32(ctx, u, v);
+                    srcRgba = ApplyTextureFunction(ctx, tex, v1.R, v1.G, v1.B, v1.A);
                 }
 
-                if (alphaBlend)
-                    srcRgba = BlendAlpha(ctx, ReadVramPixel32(baseAddr, width, x, y), srcRgba);
-
-                WriteFramePixel32(ctx, baseAddr, width, x, y, srcRgba);
+                CommitPixel(ctx, baseAddr, width, x, y, v1.Z, srcRgba, alphaBlend);
             }
         }
+    }
+
+    private uint ApplyTextureFunction(int ctx, uint tex, byte r, byte g, byte b, byte a)
+    {
+        uint tfx = _texTfx[ctx];
+        uint tcc = _texTcc[ctx];
+        byte tr = (byte)(tex & 0xFFu);
+        byte tg = (byte)((tex >> 8) & 0xFFu);
+        byte tb = (byte)((tex >> 16) & 0xFFu);
+        byte ta = tcc != 0 ? (byte)((tex >> 24) & 0xFFu) : a;
+
+        if (tfx == 1) // DECAL
+            return PackRgba(tr, tg, tb, ta);
+
+        // MODULATE (default, PS2 0x80 = 1.0)
+        byte mr = (byte)Math.Min(255, (tr * r) >> 7);
+        byte mg = (byte)Math.Min(255, (tg * g) >> 7);
+        byte mb = (byte)Math.Min(255, (tb * b) >> 7);
+        byte ma = tcc != 0 ? (byte)Math.Min(255, (ta * a) >> 7) : a;
+        return PackRgba(mr, mg, mb, ma);
     }
 
     private uint SampleTexture32(int ctx, int u, int v)
@@ -447,7 +565,110 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         int h = _texHeight[ctx];
         u = Math.Clamp(u, 0, w - 1);
         v = Math.Clamp(v, 0, h - 1);
-        return ReadVramPixel32(_texBase[ctx], _texBufWidth[ctx], u, v);
+
+        uint baseAddr = _texBase[ctx];
+        int bw = _texBufWidth[ctx];
+        uint psm = _texPsm[ctx];
+
+        switch (psm)
+        {
+            case 0x00: // PSMCT32
+                return ReadVramPixel32(baseAddr, bw, u, v);
+            case 0x01: // PSMCT24
+                return (ReadVramPixel32(baseAddr, bw, u, v) & 0x00FF_FFFFu) | 0x8000_0000u;
+            case 0x02: // PSMCT16
+            case 0x0A: // PSMCT16S
+                return ExpandRgb5551(ReadVramPixel16(baseAddr, bw, u, v));
+            case 0x13: // PSMT8 (8-bit paletted)
+            {
+                int idx = ReadVramPixel8(baseAddr, bw, u, v);
+                if (_texCsm[ctx] == 0)
+                    idx = (idx & ~0x18) | ((idx & 0x08) << 1) | ((idx & 0x10) >> 1);
+                return _clutCache[(idx + (int)(_texCsa[ctx] * 16u)) & 0xFF];
+            }
+            case 0x14: // PSMT4 (4-bit paletted)
+            {
+                int idx = ReadVramPixel4(baseAddr, bw, u, v);
+                return _clutCache[(idx + (int)(_texCsa[ctx] * 16u)) & 0xFF];
+            }
+            case 0x1B: // PSMT8H (upper 8 bits of 32-bit VRAM pixel)
+            {
+                int idx = (int)((ReadVramPixel32(baseAddr, bw, u, v) >> 24) & 0xFFu);
+                if (_texCsm[ctx] == 0)
+                    idx = (idx & ~0x18) | ((idx & 0x08) << 1) | ((idx & 0x10) >> 1);
+                return _clutCache[(idx + (int)(_texCsa[ctx] * 16u)) & 0xFF];
+            }
+            case 0x24: // PSMT4HL (bits 24..27 of 32-bit VRAM pixel)
+            {
+                int idx = (int)((ReadVramPixel32(baseAddr, bw, u, v) >> 24) & 0xFu);
+                return _clutCache[(idx + (int)(_texCsa[ctx] * 16u)) & 0xFF];
+            }
+            case 0x2C: // PSMT4HH (bits 28..31 of 32-bit VRAM pixel)
+            {
+                int idx = (int)((ReadVramPixel32(baseAddr, bw, u, v) >> 28) & 0xFu);
+                return _clutCache[(idx + (int)(_texCsa[ctx] * 16u)) & 0xFF];
+            }
+            default:
+                return ReadVramPixel32(baseAddr, bw, u, v);
+        }
+    }
+
+    private void CommitPixel(int ctx, uint baseAddr, int width, int x, int y, uint z, uint srcRgba, bool alphaBlend)
+    {
+        ulong test = _testReg[ctx];
+        bool writeFb = true;
+        bool writeZb = !_zbufMask[ctx];
+
+        // Alpha Test (ATE bit 0, ATST bits 1..3, AREF bits 4..11, AFAIL bits 12..13)
+        if ((test & 1ul) != 0)
+        {
+            byte alpha = (byte)((srcRgba >> 24) & 0xFFu);
+            byte aref = (byte)((test >> 4) & 0xFFu);
+            int atst = (int)((test >> 1) & 7ul);
+            bool pass = atst switch
+            {
+                0 => false,
+                1 => true,
+                2 => alpha < aref,
+                3 => alpha <= aref,
+                4 => alpha == aref,
+                5 => alpha >= aref,
+                6 => alpha > aref,
+                7 => alpha != aref,
+                _ => true
+            };
+
+            if (!pass)
+            {
+                int afail = (int)((test >> 12) & 3ul);
+                if (afail == 0) return;          // KEEP (discard)
+                if (afail == 1) writeZb = false; // FB_ONLY
+                else if (afail == 2) writeFb = false; // ZB_ONLY
+            }
+        }
+
+        // Depth Test (ZTE bit 16, ZTST bits 17..18)
+        if ((test & (1ul << 16)) != 0)
+        {
+            int ztst = (int)((test >> 17) & 3ul);
+            if (ztst == 0) return; // NEVER
+            if (ztst != 1) // 1 = ALWAYS
+            {
+                uint dstZ = ReadVramPixel32(_zbufBase[ctx], width, x, y);
+                bool zPass = ztst == 2 ? (z >= dstZ) : (z > dstZ);
+                if (!zPass) return;
+            }
+        }
+
+        if (writeZb && _zbufBase[ctx] != baseAddr)
+            WriteVramPixel32(_zbufBase[ctx], width, x, y, z);
+
+        if (writeFb)
+        {
+            if (alphaBlend)
+                srcRgba = BlendAlpha(ctx, ReadVramPixel32(baseAddr, width, x, y), srcRgba);
+            WriteFramePixel32(ctx, baseAddr, width, x, y, srcRgba);
+        }
     }
 
     private uint ReadVramPixel32(uint baseAddr, int stridePixels, int x, int y)
@@ -568,18 +789,11 @@ public sealed class SoftwareGsRenderer : IGsRenderer
                         v = (int)(t * _texHeight[ctx]);
                     }
                     uint tex = SampleTexture32(ctx, u, v);
-                    // Modulate texture with vertex color (PS2 0x80 = 1.0)
-                    byte mr = (byte)Math.Min(255, ((tex & 0xFF) * r) >> 7);
-                    byte mg = (byte)Math.Min(255, (((tex >> 8) & 0xFF) * g) >> 7);
-                    byte mb = (byte)Math.Min(255, (((tex >> 16) & 0xFF) * b) >> 7);
-                    byte ma = (byte)Math.Min(255, (((tex >> 24) & 0xFF) * a) >> 7);
-                    srcRgba = PackRgba(mr, mg, mb, ma);
+                    srcRgba = ApplyTextureFunction(ctx, tex, r, g, b, a);
                 }
 
-                if (alphaBlend)
-                    srcRgba = BlendAlpha(ctx, ReadVramPixel32(baseAddr, width, x, y), srcRgba);
-
-                WriteFramePixel32(ctx, baseAddr, width, x, y, srcRgba);
+                uint z = (uint)((w0 * v0.Z + w1 * v1.Z + w2 * v2.Z) / area);
+                CommitPixel(ctx, baseAddr, width, x, y, z, srcRgba, alphaBlend);
             }
         }
     }
@@ -632,6 +846,60 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         _vram[byteOff + 1] = (byte)(rgba >> 8);
         _vram[byteOff + 2] = (byte)(rgba >> 16);
         _vram[byteOff + 3] = (byte)(rgba >> 24);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private ushort ReadVramPixel16(uint baseAddr, int stridePixels, int x, int y)
+    {
+        if (x < 0 || y < 0) return 0;
+        uint byteOff = (baseAddr + (uint)((y * stridePixels + x) * 2)) & (VramSize - 2u);
+        return (ushort)(_vram[byteOff] | (_vram[byteOff + 1] << 8));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void WriteVramPixel16(uint baseAddr, int stridePixels, int x, int y, ushort px16)
+    {
+        if (x < 0 || y < 0) return;
+        uint byteOff = (baseAddr + (uint)((y * stridePixels + x) * 2)) & (VramSize - 2u);
+        _vram[byteOff] = (byte)px16;
+        _vram[byteOff + 1] = (byte)(px16 >> 8);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private byte ReadVramPixel8(uint baseAddr, int stridePixels, int x, int y)
+    {
+        if (x < 0 || y < 0) return 0;
+        uint byteOff = (baseAddr + (uint)(y * stridePixels + x)) & (VramSize - 1u);
+        return _vram[byteOff];
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void WriteVramPixel8(uint baseAddr, int stridePixels, int x, int y, byte px8)
+    {
+        if (x < 0 || y < 0) return;
+        uint byteOff = (baseAddr + (uint)(y * stridePixels + x)) & (VramSize - 1u);
+        _vram[byteOff] = px8;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private byte ReadVramPixel4(uint baseAddr, int stridePixels, int x, int y)
+    {
+        if (x < 0 || y < 0) return 0;
+        int idx = y * stridePixels + x;
+        uint byteOff = (baseAddr + (uint)(idx >> 1)) & (VramSize - 1u);
+        return (byte)((idx & 1) == 0 ? (_vram[byteOff] & 0xFu) : ((_vram[byteOff] >> 4) & 0xFu));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void WriteVramPixel4(uint baseAddr, int stridePixels, int x, int y, byte px4)
+    {
+        if (x < 0 || y < 0) return;
+        int idx = y * stridePixels + x;
+        uint byteOff = (baseAddr + (uint)(idx >> 1)) & (VramSize - 1u);
+        if ((idx & 1) == 0)
+            _vram[byteOff] = (byte)((_vram[byteOff] & 0xF0) | (px4 & 0x0F));
+        else
+            _vram[byteOff] = (byte)((_vram[byteOff] & 0x0F) | ((px4 & 0x0F) << 4));
     }
 
     public string GetDebugSummary()
@@ -692,14 +960,13 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         int dispHeight = dh > 0 ? Math.Clamp((dh + 1) / magv, 64, 1024) : height;
 
         bool interlace = (Smode2 & 1ul) != 0;
-        bool frameMode = (Smode2 & 2ul) != 0; // FFMD: 0 = FIELD (half-height VRAM), 1 = FRAME (full-height VRAM)
-        int srcHeight = (interlace && !frameMode && dispHeight > 256)
-            ? (dispHeight / 2)
-            : dispHeight;
-
-        // If scissor/rendering is strictly half-height (e.g. 640x224 field) while FFMD=1, honour active field height
+        int srcHeight = dispHeight;
+        // Half-height field rendering (e.g. OSDSYS 640x224 scissor) stretches cleanly to 448 lines
         if (interlace && srcHeight > 256 && _scay1[0] > 0 && _scay1[0] <= 256)
             srcHeight = _scay1[0] + 1;
+
+        uint dispPsm = (uint)((dispFb >> 15) & 0x1Fu);
+        bool is16Bit = dispPsm is 0x02 or 0x0A;
 
         for (int y = 0; y < height; y++)
         {
@@ -708,12 +975,23 @@ public sealed class SoftwareGsRenderer : IGsRenderer
             for (int x = 0; x < width; x++)
             {
                 int sx = dbx + (x * srcWidth) / width;
-                uint src = (baseAddr + (uint)((sy * fbw + sx) * 4)) & (VramSize - 4u);
                 int dst = dstRow + x * 4;
-                _frameBuffer[dst] = _vram[src + 2];     // B
-                _frameBuffer[dst + 1] = _vram[src + 1]; // G
-                _frameBuffer[dst + 2] = _vram[src];     // R
-                _frameBuffer[dst + 3] = 0xFF;           // A
+                if (is16Bit)
+                {
+                    uint rgba = ExpandRgb5551(ReadVramPixel16(baseAddr, fbw, sx, sy));
+                    _frameBuffer[dst] = (byte)(rgba >> 16);     // B
+                    _frameBuffer[dst + 1] = (byte)(rgba >> 8);  // G
+                    _frameBuffer[dst + 2] = (byte)rgba;         // R
+                    _frameBuffer[dst + 3] = 0xFF;               // A
+                }
+                else
+                {
+                    uint src = (baseAddr + (uint)((sy * fbw + sx) * 4)) & (VramSize - 4u);
+                    _frameBuffer[dst] = _vram[src + 2];     // B
+                    _frameBuffer[dst + 1] = _vram[src + 1]; // G
+                    _frameBuffer[dst + 2] = _vram[src];     // R
+                    _frameBuffer[dst + 3] = 0xFF;           // A
+                }
             }
         }
 

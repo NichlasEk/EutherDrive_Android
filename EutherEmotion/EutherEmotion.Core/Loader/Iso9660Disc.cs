@@ -126,21 +126,43 @@ public sealed class Iso9660Disc : IDisposable
                pvd[3] == (byte)'0' && pvd[4] == (byte)'0' && pvd[5] == (byte)'1';
     }
 
-    public bool ReadSector(uint lsn, Span<byte> destination2048)
+    public bool ReadSector(uint lsn, Span<byte> destination2048) =>
+        ReadSectorWithSize(lsn, 2048, destination2048);
+
+    public bool ReadSectorWithSize(uint lsn, int requestedBytes, Span<byte> dest)
     {
-        if (destination2048.Length < 2048 || lsn >= Info.TotalSectors)
+        if (dest.Length < requestedBytes || lsn >= Info.TotalSectors)
             return false;
 
-        long offset = (long)lsn * _sectorSize + _dataOffset;
+        int offsetInSector;
+        if (_sectorSize == 2352)
+        {
+            offsetInSector = requestedBytes switch
+            {
+                2352 => 0,
+                2340 => 12,
+                2328 => 24,
+                _ => _dataOffset
+            };
+        }
+        else
+        {
+            offsetInSector = 0;
+        }
+
+        int copyBytes = Math.Min(requestedBytes, _sectorSize - offsetInSector);
+        long offset = (long)lsn * _sectorSize + offsetInSector;
         _stream.Seek(offset, SeekOrigin.Begin);
         int read = 0;
-        while (read < 2048)
+        while (read < copyBytes)
         {
-            int n = _stream.Read(destination2048.Slice(read, 2048 - read));
+            int n = _stream.Read(dest.Slice(read, copyBytes - read));
             if (n <= 0) break;
             read += n;
         }
-        return read == 2048;
+        if (read < requestedBytes)
+            dest.Slice(read, requestedBytes - read).Clear();
+        return read == copyBytes;
     }
 
     public bool TryReadFile(string isoPath, out byte[]? data)

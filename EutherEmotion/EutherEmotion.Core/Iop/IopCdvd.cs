@@ -21,12 +21,13 @@ public sealed class IopCdvd
 
     private uint _readLsn;
     private uint _readSectorsLeft;
-    private readonly byte[] _sectorBuf = new byte[2048];
+    private int _readSectorSize = 2048;
 
     public Iso9660Disc? Disc { get; set; }
     public Action<string>? Log { get; set; }
     public Action? OnReadReady { get; set; }
     public bool HasPendingRead => _readSectorsLeft > 0;
+    public int ReadSectorSize => _readSectorSize;
 
     public IopCdvd(Action<int> raiseIrq)
     {
@@ -101,7 +102,15 @@ public sealed class IopCdvd
             byte[] p = _nParams.ToArray();
             _readLsn = (uint)(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24));
             _readSectorsLeft = (uint)(p[4] | (p[5] << 8) | (p[6] << 16) | (p[7] << 24));
-            Log?.Invoke($"[CDVD N-CMD] cmd=0x{cmd:X2} lsn={_readLsn} sectors={_readSectorsLeft}");
+            byte dataPattern = (cmd == 0x06 && p.Length >= 11) ? p[10] : (byte)0;
+            _readSectorSize = dataPattern switch
+            {
+                1 => 2328,
+                2 => 2340,
+                3 => 2352,
+                _ => 2048
+            };
+            Log?.Invoke($"[CDVD N-CMD] cmd=0x{cmd:X2} lsn={_readLsn} sectors={_readSectorsLeft} secSize={_readSectorSize}");
         }
         else
         {
@@ -116,12 +125,12 @@ public sealed class IopCdvd
         _raiseIrq(2);    // CDVD IRQ
     }
 
-    public bool ReadNextSector(Span<byte> dest2048)
+    public bool ReadNextSector(Span<byte> dest)
     {
         if (Disc == null || _readSectorsLeft == 0)
             return false;
 
-        bool ok = Disc.ReadSector(_readLsn, dest2048);
+        bool ok = Disc.ReadSectorWithSize(_readLsn, _readSectorSize, dest);
         _readLsn++;
         _readSectorsLeft--;
         return ok;

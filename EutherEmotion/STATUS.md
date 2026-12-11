@@ -2,14 +2,14 @@
 
 **Senast uppdaterad:** 2026-12-11  
 **Branch:** `main`  
-**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **18/18** enhetstester gröna.
+**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **19/19** enhetstester gröna.
 
 ---
 
 ## Verifierade milstolpar
 
 - **PS2 BIOS (`ps2-0160a-20010427.bin`):** Bootar hela Sony-kerneln, initierar 32 MB RDRAM, TLB/KSEG3, IOP, SIF, SPU2, CDVD och startar `OSDSYS` med **ren, korrekt 4:3-bild live i `EutherDrive.UI`** ("Sony Computer Entertainment" + glödande ljuspunkter med korrekt interlace-scanout och `ALPHA_1/2`-blending).
-- ***Gradius V* (`GRADIUS_V.iso`, `SLUS_207.12;1`):** Fast-bootar genom riktig Sony PS2 BIOS-kernel, streamar alla 133 sektorer av `IOPRP280.IMG` via CDVD DMA ch3, startar om IOP, slutför `SIF_RPC` (`smflg=0x70000`), kör in i Treasures spelmotor och ritar sina första pixlar i `EutherDrive.UI` (texturerna ser än så länge randiga/korrupta ut p.g.a. saknad `PSMT8`/`PSMT4` CLUT-avkodning och GS VRAM-swizzling).
+- ***Gradius V* (`GRADIUS_V.iso`, `SLUS_207.12;1`):** Fast-bootar genom riktig Sony PS2 BIOS-kernel, läser 2340-bytes Mode2 CD-sektorer (`ReadCD` `dataPattern=2`), streamar `IOPRP280.IMG` via CDVD DMA ch3, startar om IOP, slutför `SIF_RPC` (`smflg=0x70000`), initierar `PMODE=0x8067` / 640×448 display (`DISPFB1/2`), och kör **0 oimplementerade instruktionsvarningar** (efter `PPACB`/`PEXTUH`/`PEXTUB`) i ~38 MIPS!
 - **EutherDrive-integration:** `Ps2Adapter` är kopplad i `EutherDrive.Core` och `EutherDrive.UI` med stöd för `.elf`, `.iso` (med automatisk BIOS-detektering) och 4 MB PS2 BIOS `.bin`.
 
 ---
@@ -22,7 +22,7 @@
 | **EE IL-JIT (Dynarec)** | Grund klar (616 MIPS på tät loop) | `EutherEmotion.Core/Cpu/EeJit.cs` — `DynamicMethod` med inlinad 4 KB fastmem page-table. Avstängd som default i `Ps2Adapter` tills hot-block-tröskel införs (undviker kall kompileringskostnad under boot). |
 | **VU0 (COP2) & VU1** | Fungerande | `EutherEmotion.Core/Cpu/Vu0State.cs` (komplett 3D-matte: `VMULA`/`VMADDA`/`VMSUBA`, `VFTOI`/`VITOF`, `VDIV`/`VSQRT`/`VRSQRT`, `VOPMULA`/`VOPMSUB`, `VCLIPw`), `Vu1Unit.cs` (VLIW micro-mode + `XGKICK` -> GIF PATH1). |
 | **Minne, Bus, DMAC, VIF, SIF** | Fungerande | `EeMemory.cs` (32 MB RDRAM, 16 KB Scratchpad, 4 MB BIOS, 2 MB IOP RAM, 4 KB fastmem + TLB KSEG3-mappning), `EeBus.cs`, `EeDmac.cs` (10 kanaler, chain mode, 64-bit `TTE=1`), `VifUnit.cs`, `SifController.cs`, `MchController.cs`. |
-| **GIF & GS (Software + Hardware-gränssnitt)** | Fungerande | `GifController.cs` (`PACKED`/`REGLIST`/`IMAGE`), `SoftwareGsRenderer.cs` (4 MB VRAM, `SMODE2`/`DISPLAY`/`DISPFB` interlace-scanout, `FBMSK`, `ALPHA_1/2`, `BITBLTBUF`/`HWREG`, `ST`/`UV`-texturer, `OnVBlank` `VSINT`/`FIELD` + `FINISH`/`SIGNAL` IRQ), `HardwareGsRenderer.cs` (GPU-batcher förberedd för OpenGL/Vulkan). |
+| **GIF & GS (Software + Hardware-gränssnitt)** | Fungerande | `GifController.cs` (`PACKED`/`REGLIST`/`IMAGE`), `SoftwareGsRenderer.cs` (4 MB VRAM, `SMODE2`/`DISPLAY`/`DISPFB` interlace-scanout, `FBMSK`, `ALPHA_1/2`, `TEST_1/2` alpha- & Z-test, `ZBUF_1/2`, `PSMT8`/`PSMT4` CLUT-paletter, `PSMCT16`/`24`/`32`, `BITBLTBUF`/`HWREG`, `ST`/`UV`-texturer, `OnVBlank` `VSINT`/`FIELD` + `FINISH`/`SIGNAL` IRQ), `HardwareGsRenderer.cs` (GPU-batcher förberedd för OpenGL/Vulkan). |
 | **IOP, CDVD, SIO2, SPU2** | Fungerande | `IopCpu.cs` (R3000A), `IopBus.cs` (INTC, DMAC CDVD/SPU2/SIF0/SIF1), `IopTimers.cs`, `IopCdvd.cs` (`ReadCD`/`ReadDVD` + DMA ch3 + `ReadRTC`), `IopSio2.cs` (DualShock 2 Port 0), `IopSpu2.cs` (2 MB Sound RAM, 48-rösters PS-ADPCM + 48 kHz stereomixer). |
 | **Loaders & CLI** | Fungerande | `ElfLoader.cs`, `Iso9660Disc.cs` (2048/2352-byte sektorer + `SYSTEM.CNF`), `EutherEmotion.Headless` (`--bios`, `--iso`, `--elf`, `--steps`, `--no-jit`, `--dump-ppm`, `--bench`). |
 

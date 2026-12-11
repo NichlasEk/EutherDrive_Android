@@ -24,6 +24,7 @@ internal static unsafe class Program
         Run("R5900 COP1 single-precision FPU", TestCop1Fpu);
         Run("GIF PATH3 DMA -> Software GS rasterizer & scanout", TestGifAndSoftwareGs);
         Run("Software GS CSR VSync/FINISH, texture & alpha blending", TestGsCsrTextureAlpha);
+        Run("Software GS PSMT8/PSMT4 CLUT textures, Z-buffer & alpha test", TestGsClutAndDepthAlpha);
         Run("GIF PACKED 128-bit RGBAQ & XYZ2 unpacking", TestGifPackedMode);
         Run("VU1 micro-mode XGKICK -> GIF PATH1 -> GS scanout", TestVu1XgKick);
         Run("HardwareGsRenderer GPU triangle/sprite batching", TestHardwareGsBatcher);
@@ -586,6 +587,71 @@ internal static unsafe class Program
         AssertEq(ps2.Ee.State.Halted, (byte)1, "ELF halted cleanly");
         AssertEq(ps2.Ee.State.ReadGprS32(16), 55, "ELF sum 1..10");
         AssertEq(output, "EutherEmotion OK!", "ELF HLE console output");
+    }
+
+    private static void TestGsClutAndDepthAlpha()
+    {
+        var gs = new EutherEmotion.Core.Video.SoftwareGsRenderer();
+        gs.Reset();
+        gs.WritePrivilegedRegister(0x1200_0000, 0x01); // PMODE EN1=1
+        gs.WritePrivilegedRegister(0x1200_0070, 10ul << 9); // DISPFB1 base=0, fbw=640
+        gs.WriteInternalRegister(0x4C, 10ul << 16); // FRAME_1 base=0, fbw=640, PSMCT32
+        gs.WriteInternalRegister(0x4E, 0x100ul);    // ZBUF_1 base=0x200000, ZMSK=0
+
+        // Upload 2-entry PSMCT32 CLUT at block 0x2000 (byte 0x200000 + ... -> use block 0x1000 = byte 0x100000)
+        // Entry 0 = transparent black, Entry 1 = bright magenta (R=0xF0, G=0x20, B=0xD0, A=0x80)
+        gs.WriteInternalRegister(0x50, (0x1000ul << 32) | (1ul << 48) | (0x00ul << 56)); // BITBLTBUF DBP=0x1000, DBW=64, PSMCT32
+        gs.WriteInternalRegister(0x51, 0); // TRXPOS (0,0)
+        gs.WriteInternalRegister(0x52, 2ul | (1ul << 32)); // TRXREG 2x1
+        gs.WriteInternalRegister(0x53, 0); // TRXDIR Host->Local
+        ulong clut01 = 0x0000_0000ul | (0x80D0_20F0ul << 32);
+        gs.WriteInternalRegister(0x54, clut01);
+
+        // Upload 8x1 PSMT8 texture at block 0x1200 (byte 0x120000): pixel 0 = idx 0, pixel 1..7 = idx 1
+        gs.WriteInternalRegister(0x50, (0x1200ul << 32) | (1ul << 48) | (0x13ul << 56)); // PSMT8
+        gs.WriteInternalRegister(0x51, 0);
+        gs.WriteInternalRegister(0x52, 8ul | (1ul << 32));
+        gs.WriteInternalRegister(0x53, 0);
+        gs.WriteInternalRegister(0x54, 0x0101_0101_0101_0100ul);
+
+        // Bind TEX0_1: TBP0=0x1200, TBW=1(64), PSM=0x13(PSMT8), TW=3(8), TH=0(1), TCC=1, TFX=1(DECAL), CBP=0x1000, CPSM=0, CSM=0, CSA=0, CLD=1
+        ulong tex0 = 0x1200ul
+            | (1ul << 14)
+            | (0x13ul << 20)
+            | (3ul << 26)
+            | (0ul << 30)
+            | (1ul << 34)
+            | (1ul << 35)
+            | (0x1000ul << 37)
+            | (0ul << 51)
+            | (1ul << 61);
+        gs.WriteInternalRegister(0x06, tex0);
+
+        // Enable Alpha Test (ATE=1, ATST=6 GREATER, AREF=0x10, AFAIL=0 KEEP) + Depth Test (ZTE=1, ZTST=2 GEQUAL)
+        gs.WriteInternalRegister(0x47, 1ul | (6ul << 1) | (0x10ul << 4) | (1ul << 16) | (2ul << 17));
+
+        // Draw textured sprite (0,0)-(8,2) at Z=100
+        gs.WriteInternalRegister(0x00, 6u | (1u << 4) | (1u << 8)); // PRIM=Sprite, TME=1, FST=1(UV)
+        gs.WriteInternalRegister(0x01, 0x8080_8080ul);
+        gs.WriteInternalRegister(0x03, 0); // UV (0,0)
+        gs.WriteInternalRegister(0x05, (100ul << 32) | 0ul);
+        gs.WriteInternalRegister(0x03, (8ul << 4) | ((1ul << 4) << 16)); // UV (8,1)
+        gs.WriteInternalRegister(0x05, (100ul << 32) | ((2ul << 4) << 16) | (8ul << 4));
+
+        // Try to overwrite with a green sprite at LOWER Z=50 (must be rejected by Z-buffer!)
+        gs.WriteInternalRegister(0x00, 6u); // untextured Sprite
+        gs.WriteInternalRegister(0x01, 0x8000_FF00ul); // Green, A=0x80
+        gs.WriteInternalRegister(0x05, (50ul << 32) | 0ul);
+        gs.WriteInternalRegister(0x05, (50ul << 32) | ((2ul << 4) << 16) | (8ul << 4));
+
+        var fb = gs.GetFrameBufferBgra32(out _, out _, out int stride);
+        // Pixel (0,0) had CLUT idx 0 (alpha=0) -> rejected by alpha test, then written by Z=50 green!
+        AssertEq(fb[1], (byte)0xFF, "Alpha-rejected pixel overwritten by Z=50 green G");
+        // Pixel (2,0) had CLUT idx 1 (magenta) at Z=100 -> preserved over Z=50 green!
+        int off = 2 * 4;
+        AssertEq(fb[off + 2], (byte)0xF0, "CLUT PSMT8 magenta R preserved by Z-buffer");
+        AssertEq(fb[off + 1], (byte)0x20, "CLUT PSMT8 magenta G preserved by Z-buffer");
+        AssertEq(fb[off + 0], (byte)0xD0, "CLUT PSMT8 magenta B preserved by Z-buffer");
     }
 
     private static byte[] BuildMinimalMipsElf(uint loadAddr, byte[] payload)

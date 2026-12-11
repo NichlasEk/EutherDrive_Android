@@ -337,12 +337,13 @@ public sealed unsafe class IopBus
         uint blockCount = (_cdvdBcr >> 16) & 0xFFFFu;
         uint totalBytes = blockSize * 4u * Math.Max(1u, blockCount);
         uint addr = _cdvdMadr & 0x001F_FFFFu;
-        byte[] sector = new byte[2048];
+        int secSize = Cdvd.ReadSectorSize;
+        byte[] sector = new byte[secSize];
 
         uint transferred = 0;
         while (transferred < totalBytes && Cdvd.ReadNextSector(sector))
         {
-            uint chunk = Math.Min(2048u, totalBytes - transferred);
+            uint chunk = Math.Min((uint)secSize, totalBytes - transferred);
             for (uint i = 0; i < chunk; i++)
                 _memory.IopRam[(addr + transferred + i) & (EeMemory.IopRamSize - 1)] = sector[i];
             transferred += chunk;
