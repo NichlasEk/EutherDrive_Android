@@ -1,0 +1,386 @@
+using System.Runtime.CompilerServices;
+using System.Runtime.Intrinsics;
+using EutherEmotion.Core.Video;
+
+namespace EutherEmotion.Core.Cpu;
+
+/// <summary>
+/// Vector Unit 1 (VU1) VLIW micro-mode interpreter.
+/// Executes 64-bit instruction pairs (Upper float SIMD + Lower integer/memory/branch/XGKICK)
+/// from 16 KB VU1 Code Memory and feeds XGKICK GIF packets to GIF PATH1.
+/// </summary>
+public sealed unsafe class Vu1Unit
+{
+    private readonly byte* _codeMem; // 16 KB (2048 x 64-bit instructions)
+    private readonly byte* _dataMem; // 16 KB (1024 x 128-bit qwords)
+    private readonly GifController _gif;
+
+    public readonly Vector128<float>[] Vf = new Vector128<float>[32];
+    public readonly ushort[] Vi = new ushort[16];
+    public Vector128<float> Acc;
+    public float Q = 1.0f;
+    public float P = 0.0f;
+    public float I = 0.0f;
+    public uint Pc;
+    public uint XTop;
+    public uint XItop;
+
+    public long MicroInstructionsExecuted { get; private set; }
+    public long XgKicks { get; private set; }
+
+    public Vu1Unit(byte* codeMem, byte* dataMem, GifController gif)
+    {
+        _codeMem = codeMem;
+        _dataMem = dataMem;
+        _gif = gif;
+        Reset();
+    }
+
+    public void Reset()
+    {
+        Array.Clear(Vf);
+        Array.Clear(Vi);
+        Vf[0] = Vector128.Create(0f, 0f, 0f, 1f);
+        Acc = Vector128<float>.Zero;
+        Q = 1.0f;
+        P = 0.0f;
+        I = 0.0f;
+        Pc = 0;
+        XTop = 0;
+        XItop = 0;
+        MicroInstructionsExecuted = 0;
+        XgKicks = 0;
+    }
+
+    public void ExecuteMicro(uint startAddrWords, uint xtop, uint xitop, int maxSteps = 65536)
+    {
+        Pc = (startAddrWords * 8u) & 0x3FF8u;
+        XTop = xtop;
+        XItop = xitop;
+
+        bool branchPending = false;
+        uint branchTarget = 0;
+        bool endPending = false;
+
+        for (int step = 0; step < maxSteps; step++)
+        {
+            uint lower = *(uint*)(_codeMem + (Pc & 0x3FF8u));
+            uint upper = *(uint*)(_codeMem + ((Pc + 4) & 0x3FFCu));
+
+            bool eBit = (upper & 0x4000_0000u) != 0; // E-bit: end after next (delay slot) instruction
+            bool iBit = (upper & 0x8000_0000u) != 0; // I-bit: lower word is immediate float I
+
+            uint nextPc = (Pc + 8u) & 0x3FF8u;
+
+            ExecuteUpper(upper);
+            if (iBit)
+            {
+                I = BitConverter.UInt32BitsToSingle(lower);
+            }
+            else
+            {
+                ExecuteLower(lower, nextPc, ref branchPending, ref branchTarget);
+            }
+
+            Vf[0] = Vector128.Create(0f, 0f, 0f, 1f);
+            Vi[0] = 0;
+            MicroInstructionsExecuted++;
+
+            if (endPending)
+                break;
+
+            if (branchPending)
+            {
+                Pc = branchTarget & 0x3FF8u;
+                branchPending = false;
+            }
+            else
+            {
+                Pc = nextPc;
+            }
+
+            if (eBit)
+                endPending = true;
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void WriteVf(int reg, Vector128<float> val, uint dest)
+    {
+        reg &= 31;
+        if (reg == 0) return;
+        if (dest == 0xFu) { Vf[reg] = val; return; }
+        var cur = Vf[reg];
+        Vf[reg] = Vector128.Create(
+            (dest & 8u) != 0 ? val.GetElement(0) : cur.GetElement(0),
+            (dest & 4u) != 0 ? val.GetElement(1) : cur.GetElement(1),
+            (dest & 2u) != 0 ? val.GetElement(2) : cur.GetElement(2),
+            (dest & 1u) != 0 ? val.GetElement(3) : cur.GetElement(3));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void WriteAcc(Vector128<float> val, uint dest)
+    {
+        if (dest == 0xFu) { Acc = val; return; }
+        var cur = Acc;
+        Acc = Vector128.Create(
+            (dest & 8u) != 0 ? val.GetElement(0) : cur.GetElement(0),
+            (dest & 4u) != 0 ? val.GetElement(1) : cur.GetElement(1),
+            (dest & 2u) != 0 ? val.GetElement(2) : cur.GetElement(2),
+            (dest & 1u) != 0 ? val.GetElement(3) : cur.GetElement(3));
+    }
+
+    private void ExecuteUpper(uint upper)
+    {
+        uint dest = (upper >> 21) & 0xFu;
+        int ft = (int)((upper >> 16) & 0x1F);
+        int fs = (int)((upper >> 11) & 0x1F);
+        int fd = (int)((upper >> 6) & 0x1F);
+        uint funct = upper & 0x3Fu;
+
+        var s = Vf[fs];
+        var t = Vf[ft];
+
+        switch (funct)
+        {
+            case 0x00: WriteVf(fd, s + Vector128.Create(t.GetElement(0)), dest); break;
+            case 0x01: WriteVf(fd, s + Vector128.Create(t.GetElement(1)), dest); break;
+            case 0x02: WriteVf(fd, s + Vector128.Create(t.GetElement(2)), dest); break;
+            case 0x03: WriteVf(fd, s + Vector128.Create(t.GetElement(3)), dest); break;
+            case 0x04: WriteVf(fd, s - Vector128.Create(t.GetElement(0)), dest); break;
+            case 0x05: WriteVf(fd, s - Vector128.Create(t.GetElement(1)), dest); break;
+            case 0x06: WriteVf(fd, s - Vector128.Create(t.GetElement(2)), dest); break;
+            case 0x07: WriteVf(fd, s - Vector128.Create(t.GetElement(3)), dest); break;
+            case 0x08: WriteVf(fd, Acc + s * Vector128.Create(t.GetElement(0)), dest); break;
+            case 0x09: WriteVf(fd, Acc + s * Vector128.Create(t.GetElement(1)), dest); break;
+            case 0x0A: WriteVf(fd, Acc + s * Vector128.Create(t.GetElement(2)), dest); break;
+            case 0x0B: WriteVf(fd, Acc + s * Vector128.Create(t.GetElement(3)), dest); break;
+            case 0x18: WriteVf(fd, s * Vector128.Create(t.GetElement(0)), dest); break;
+            case 0x19: WriteVf(fd, s * Vector128.Create(t.GetElement(1)), dest); break;
+            case 0x1A: WriteVf(fd, s * Vector128.Create(t.GetElement(2)), dest); break;
+            case 0x1B: WriteVf(fd, s * Vector128.Create(t.GetElement(3)), dest); break;
+            case 0x1C: WriteVf(fd, s * Vector128.Create(Q), dest); break; // MULq
+            case 0x1E: WriteVf(fd, s * Vector128.Create(I), dest); break; // MULi
+            case 0x20: WriteVf(fd, s + Vector128.Create(Q), dest); break; // ADDq
+            case 0x22: WriteVf(fd, s + Vector128.Create(I), dest); break; // ADDi
+            case 0x28: WriteVf(fd, s + t, dest); break;
+            case 0x29: WriteVf(fd, Acc + s * t, dest); break;
+            case 0x2A: WriteVf(fd, s * t, dest); break;
+            case 0x2C: WriteVf(fd, s - t, dest); break;
+            case 0x3C:
+            case 0x3D:
+            case 0x3E:
+            case 0x3F:
+            {
+                uint op2 = ((upper >> 4) & 0x7Cu) | (upper & 3u);
+                switch (op2)
+                {
+                    case 0x04: WriteVf(ft, Vector128.Create((float)(int)BitConverter.SingleToInt32Bits(s.GetElement(0)), (float)(int)BitConverter.SingleToInt32Bits(s.GetElement(1)), (float)(int)BitConverter.SingleToInt32Bits(s.GetElement(2)), (float)(int)BitConverter.SingleToInt32Bits(s.GetElement(3))), dest); break; // ITOF0
+                    case 0x14: WriteVf(ft, Vector128.Create(BitConverter.Int32BitsToSingle((int)s.GetElement(0)), BitConverter.Int32BitsToSingle((int)s.GetElement(1)), BitConverter.Int32BitsToSingle((int)s.GetElement(2)), BitConverter.Int32BitsToSingle((int)s.GetElement(3))), dest); break; // FTOI0
+                    case 0x15: WriteVf(ft, Vector128.Create(BitConverter.Int32BitsToSingle((int)(s.GetElement(0) * 16f)), BitConverter.Int32BitsToSingle((int)(s.GetElement(1) * 16f)), BitConverter.Int32BitsToSingle((int)(s.GetElement(2) * 16f)), BitConverter.Int32BitsToSingle((int)(s.GetElement(3) * 16f))), dest); break; // FTOI4
+                    case 0x18: WriteAcc(s * Vector128.Create(t.GetElement(0)), dest); break; // MULAx
+                    case 0x19: WriteAcc(s * Vector128.Create(t.GetElement(1)), dest); break; // MULAy
+                    case 0x1A: WriteAcc(s * Vector128.Create(t.GetElement(2)), dest); break; // MULAz
+                    case 0x1B: WriteAcc(s * Vector128.Create(t.GetElement(3)), dest); break; // MULAw
+                    case 0x08: WriteAcc(Acc + s * Vector128.Create(t.GetElement(0)), dest); break; // MADDAx
+                    case 0x09: WriteAcc(Acc + s * Vector128.Create(t.GetElement(1)), dest); break; // MADDAy
+                    case 0x0A: WriteAcc(Acc + s * Vector128.Create(t.GetElement(2)), dest); break; // MADDAz
+                    case 0x0B: WriteAcc(Acc + s * Vector128.Create(t.GetElement(3)), dest); break; // MADDAw
+                    case 0x28: WriteAcc(s + t, dest); break;
+                    case 0x2A: WriteAcc(s * t, dest); break;
+                }
+                break;
+            }
+        }
+    }
+
+    private void ExecuteLower(uint lower, uint nextPc, ref bool branchPending, ref uint branchTarget)
+    {
+        uint op = lower >> 25;
+        uint dest = (lower >> 21) & 0xFu;
+        int ft = (int)((lower >> 16) & 0x1F);
+        int fs = (int)((lower >> 11) & 0x1F);
+        int fd = (int)((lower >> 6) & 0x1F);
+        int imm11 = SignExtend11((int)(lower & 0x7FFu));
+
+        switch (op)
+        {
+            case 0x00: // LQ
+            {
+                uint addr = (uint)((Vi[fs & 15] + imm11) * 16) & 0x3FF0u;
+                WriteVf(ft, Vector128.Load((float*)(_dataMem + addr)), dest);
+                break;
+            }
+            case 0x01: // SQ
+            {
+                uint addr = (uint)((Vi[ft & 15] + imm11) * 16) & 0x3FF0u;
+                StoreVf(_dataMem + addr, Vf[fs], dest);
+                break;
+            }
+            case 0x04: // ILW
+            {
+                uint addr = (uint)((Vi[fs & 15] + imm11) * 16) & 0x3FF0u;
+                int lane = DestToLane(dest);
+                Vi[ft & 15] = (ushort)*(uint*)(_dataMem + addr + lane * 4);
+                break;
+            }
+            case 0x05: // ISW
+            {
+                uint addr = (uint)((Vi[fs & 15] + imm11) * 16) & 0x3FF0u;
+                for (int lane = 0; lane < 4; lane++)
+                    if ((dest & (8u >> lane)) != 0)
+                        *(uint*)(_dataMem + addr + lane * 4) = Vi[ft & 15];
+                break;
+            }
+            case 0x08: // IADDIU
+            {
+                ushort imm15 = (ushort)((lower & 0x7FFu) | (((lower >> 21) & 0xFu) << 11));
+                Vi[ft & 15] = (ushort)(Vi[fs & 15] + imm15);
+                break;
+            }
+            case 0x09: // ISUBIU
+            {
+                ushort imm15 = (ushort)((lower & 0x7FFu) | (((lower >> 21) & 0xFu) << 11));
+                Vi[ft & 15] = (ushort)(Vi[fs & 15] - imm15);
+                break;
+            }
+            case 0x20: // B (unconditional branch)
+                branchPending = true;
+                branchTarget = (uint)(nextPc + imm11 * 8);
+                break;
+            case 0x21: // BAL
+                Vi[ft & 15] = (ushort)((nextPc + 8) >> 3);
+                branchPending = true;
+                branchTarget = (uint)(nextPc + imm11 * 8);
+                break;
+            case 0x24: // JR
+                branchPending = true;
+                branchTarget = (uint)(Vi[fs & 15] << 3);
+                break;
+            case 0x25: // JALR
+                Vi[ft & 15] = (ushort)((nextPc + 8) >> 3);
+                branchPending = true;
+                branchTarget = (uint)(Vi[fs & 15] << 3);
+                break;
+            case 0x28: if (Vi[fs & 15] == Vi[ft & 15]) { branchPending = true; branchTarget = (uint)(nextPc + imm11 * 8); } break; // IBEQ
+            case 0x29: if (Vi[fs & 15] != Vi[ft & 15]) { branchPending = true; branchTarget = (uint)(nextPc + imm11 * 8); } break; // IBNE
+            case 0x2C: if ((short)Vi[fs & 15] < 0) { branchPending = true; branchTarget = (uint)(nextPc + imm11 * 8); } break;       // IBLTZ
+            case 0x2D: if ((short)Vi[fs & 15] > 0) { branchPending = true; branchTarget = (uint)(nextPc + imm11 * 8); } break;       // IBGTZ
+            case 0x2E: if ((short)Vi[fs & 15] <= 0) { branchPending = true; branchTarget = (uint)(nextPc + imm11 * 8); } break;      // IBLEZ
+            case 0x2F: if ((short)Vi[fs & 15] >= 0) { branchPending = true; branchTarget = (uint)(nextPc + imm11 * 8); } break;      // IBGEZ
+
+            case 0x40: // Lower Special
+            {
+                uint funct = lower & 0x3Fu;
+                switch (funct)
+                {
+                    case 0x30: Vi[fd & 15] = (ushort)(Vi[fs & 15] + Vi[ft & 15]); break; // IADD
+                    case 0x31: Vi[fd & 15] = (ushort)(Vi[fs & 15] - Vi[ft & 15]); break; // ISUB
+                    case 0x32: // IADDI
+                    {
+                        int imm5 = (fd & 0x10) != 0 ? (fd | ~0x1F) : fd;
+                        Vi[ft & 15] = (ushort)(Vi[fs & 15] + imm5);
+                        break;
+                    }
+                    case 0x34: Vi[fd & 15] = (ushort)(Vi[fs & 15] & Vi[ft & 15]); break; // IAND
+                    case 0x35: Vi[fd & 15] = (ushort)(Vi[fs & 15] | Vi[ft & 15]); break; // IOR
+                    case 0x3C:
+                    case 0x3D:
+                    case 0x3E:
+                    case 0x3F:
+                    {
+                        uint op2 = ((lower >> 4) & 0x7Cu) | (lower & 3u);
+                        switch (op2)
+                        {
+                            case 0x34: // LQI
+                            {
+                                uint addr = (uint)(Vi[fs & 15] * 16) & 0x3FF0u;
+                                WriteVf(ft, Vector128.Load((float*)(_dataMem + addr)), dest);
+                                Vi[fs & 15]++;
+                                break;
+                            }
+                            case 0x35: // SQI
+                            {
+                                uint addr = (uint)(Vi[ft & 15] * 16) & 0x3FF0u;
+                                StoreVf(_dataMem + addr, Vf[fs], dest);
+                                Vi[ft & 15]++;
+                                break;
+                            }
+                            case 0x38: // DIV
+                            {
+                                float num = Vf[fs].GetElement((int)((lower >> 21) & 3u));
+                                float den = Vf[ft].GetElement((int)((lower >> 23) & 3u));
+                                Q = den != 0f ? num / den : 0f;
+                                break;
+                            }
+                            case 0x39: // SQRT
+                                Q = MathF.Sqrt(MathF.Abs(Vf[ft].GetElement((int)((lower >> 23) & 3u))));
+                                break;
+                            case 0x3A: // RSQRT
+                            {
+                                float num = Vf[fs].GetElement((int)((lower >> 21) & 3u));
+                                float den = MathF.Sqrt(MathF.Abs(Vf[ft].GetElement((int)((lower >> 23) & 3u))));
+                                Q = den != 0f ? num / den : 0f;
+                                break;
+                            }
+                            case 0x64: Vi[ft & 15] = (ushort)XItop; break; // XITOP
+                            case 0x6C: Vi[ft & 15] = (ushort)XTop; break;  // XTOP
+                            case 0x6E: // XGKICK -> stream GIF packet from VU1 Data Memory to GIF PATH1!
+                                ExecuteXgKick(Vi[fs & 15]);
+                                break;
+                        }
+                        break;
+                    }
+                }
+                break;
+            }
+        }
+    }
+
+    private void ExecuteXgKick(ushort qwordAddr)
+    {
+        XgKicks++;
+        uint addr = (uint)(qwordAddr & 0x3FFu);
+        for (int guard = 0; guard < 1024; guard++)
+        {
+            var tag = Vector128.Load((uint*)(_dataMem + (addr * 16u)));
+            ulong lo = tag.AsUInt64().GetElement(0);
+            int nloop = (int)(lo & 0x7FFFu);
+            bool eop = (lo & (1ul << 15)) != 0;
+            int flg = (int)((lo >> 58) & 3ul);
+            int nreg = (int)((lo >> 60) & 0xFul);
+            if (nreg == 0) nreg = 16;
+
+            _gif.WriteQword(tag);
+            addr = (addr + 1u) & 0x3FFu;
+
+            int qwords = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+            for (int i = 0; i < qwords; i++)
+            {
+                _gif.WriteQword(Vector128.Load((uint*)(_dataMem + (addr * 16u))));
+                addr = (addr + 1u) & 0x3FFu;
+            }
+
+            if (eop) break;
+        }
+    }
+
+    private static void StoreVf(byte* dst, Vector128<float> val, uint dest)
+    {
+        float* f = (float*)dst;
+        if ((dest & 8u) != 0) f[0] = val.GetElement(0);
+        if ((dest & 4u) != 0) f[1] = val.GetElement(1);
+        if ((dest & 2u) != 0) f[2] = val.GetElement(2);
+        if ((dest & 1u) != 0) f[3] = val.GetElement(3);
+    }
+
+    private static int DestToLane(uint dest)
+    {
+        if ((dest & 8u) != 0) return 0;
+        if ((dest & 4u) != 0) return 1;
+        if ((dest & 2u) != 0) return 2;
+        return 3;
+    }
+
+    private static int SignExtend11(int v) => (v & 0x400) != 0 ? (v | ~0x7FF) : v;
+}

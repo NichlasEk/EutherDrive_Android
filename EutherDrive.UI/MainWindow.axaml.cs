@@ -836,6 +836,8 @@ public partial class MainWindow : Window
             return new GbaAdapter();
         if (!string.IsNullOrWhiteSpace(path) && IsN64Rom(path))
             return new N64Adapter();
+        if (!string.IsNullOrWhiteSpace(path) && Ps2Adapter.IsSupportedPath(path))
+            return new Ps2Adapter();
         if (!string.IsNullOrWhiteSpace(path) && EutherDrive.Core.Arcade.Cps1.Cps1DinoAdapter.IsSupportedArchive(path))
             return new EutherDrive.Core.Arcade.Cps1.Cps1DinoAdapter();
         if (!string.IsNullOrWhiteSpace(path) && EutherDrive.Core.Arcade.Cps2.Cps2DdsomAdapter.IsSupportedArchive(path))
@@ -4603,6 +4605,7 @@ public partial class MainWindow : Window
             GbAdapter => "Game Boy / Color",
             GbaAdapter => "Game Boy Advance",
             PsxAdapter => "PlayStation",
+            Ps2Adapter => "PlayStation 2 (EutherEmotion)",
             PceCdAdapter => "PC Engine CD",
             EutherDrive.Core.SegaCd.SegaCdAdapter => "Mega-CD / Sega CD",
             EutherDrive.Core.Sega32XAdapter => "Sega 32X",

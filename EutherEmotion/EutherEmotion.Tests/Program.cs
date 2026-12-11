@@ -1,0 +1,497 @@
+using System.Buffers.Binary;
+using System.Runtime.Intrinsics;
+using System.Text;
+using EutherEmotion.Core;
+using EutherEmotion.Core.Cpu;
+using EutherEmotion.Core.Scheduler;
+
+namespace EutherEmotion.Tests;
+
+internal static unsafe class Program
+{
+    private static int _passed;
+    private static int _failed;
+
+    public static int Main()
+    {
+        Run("EventScheduler ordering & cancel", TestScheduler);
+        Run("EeMemory page-table mirrors & 128-bit access", TestMemoryAndBus);
+        Run("R5900 ALU, 64-bit, MULT/MADD & PLZCW", TestR5900Alu);
+        Run("R5900 128-bit LQ/SQ & MMI SIMD", TestR5900Mmi);
+        Run("R5900 Branch delay slots & Branch-Likely", TestBranches);
+        Run("R5900 COP0 exceptions & ERET", TestCop0AndExceptions);
+        Run("R5900 COP1 single-precision FPU", TestCop1Fpu);
+        Run("GIF PATH3 DMA -> Software GS rasterizer & scanout", TestGifAndSoftwareGs);
+        Run("VU1 micro-mode XGKICK -> GIF PATH1 -> GS scanout", TestVu1XgKick);
+        Run("SPU2 48-voice PS-ADPCM decoder & stereo mixer", TestSpu2Adpcm);
+        Run("SIO2 DualShock 2 Port 0 controller protocol", TestDualShock2Sio2);
+        Run("EE IL-JIT Dynarec equivalence vs Interpreter", TestEeJitEquivalence);
+        Run("ElfLoader + End-to-End ELF Execution", TestElfEndToEnd);
+
+        Console.WriteLine();
+        Console.WriteLine($"Results: {_passed} passed, {_failed} failed.");
+        return _failed == 0 ? 0 : 1;
+    }
+
+    private static void Run(string name, Action test)
+    {
+        try
+        {
+            test();
+            _passed++;
+            Console.WriteLine($"[PASS] {name}");
+        }
+        catch (Exception ex)
+        {
+            _failed++;
+            Console.WriteLine($"[FAIL] {name}: {ex.Message}");
+        }
+    }
+
+    private static void Assert(bool cond, string message)
+    {
+        if (!cond) throw new Exception(message);
+    }
+
+    private static void AssertEq<T>(T actual, T expected, string label) where T : IEquatable<T>
+    {
+        if (!actual.Equals(expected))
+            throw new Exception($"{label}: expected {expected}, got {actual}");
+    }
+
+    private static void TestScheduler()
+    {
+        var sched = new EventScheduler();
+        var log = new List<int>();
+
+        sched.ScheduleRelative(300, ScheduledEventKind.EeTimer1, (_, tag) => log.Add(tag), 2);
+        sched.ScheduleRelative(100, ScheduledEventKind.EeTimer0, (_, tag) => log.Add(tag), 1);
+        sched.ScheduleRelative(200, ScheduledEventKind.EeTimer2, (_, tag) => log.Add(tag), 99);
+        sched.Cancel(ScheduledEventKind.EeTimer2);
+
+        AssertEq(sched.CyclesUntilNextEvent(), 100L, "CyclesUntilNextEvent");
+        sched.Advance(100);
+        sched.DispatchDueEvents();
+        AssertEq(log.Count, 1, "First dispatch count");
+        AssertEq(log[0], 1, "First dispatch tag");
+
+        sched.Advance(250);
+        sched.DispatchDueEvents();
+        AssertEq(log.Count, 2, "Second dispatch count");
+        AssertEq(log[1], 2, "Second dispatch tag");
+    }
+
+    private static void TestMemoryAndBus()
+    {
+        using var ps2 = new Ps2System();
+
+        // Main RAM mirrors: KUSEG (0x00100000), KSEG0 (0x80100000), KSEG1 (0xA0100000)
+        ps2.Bus.Write32(0x0010_0000u, 0xCAFE_BABEu);
+        AssertEq(ps2.Bus.Read32(0x8010_0000u), 0xCAFE_BABEu, "KSEG0 mirror");
+        AssertEq(ps2.Bus.Read32(0xA010_0000u), 0xCAFE_BABEu, "KSEG1 mirror");
+
+        // Scratchpad RAM
+        var q = Vector128.Create(0x11223344u, 0x55667788u, 0x99AABBCCu, 0xDDEEFF00u);
+        ps2.Bus.Write128(0x7000_0010u, q);
+        Assert(ps2.Bus.Read128(0x7000_0010u) == q, "Scratchpad 128-bit roundtrip");
+
+        // INTC MMIO: STAT clear-on-1, MASK toggle-on-1
+        ps2.Intc.Stat = 0x0Fu;
+        ps2.Bus.Write32(0x1000_F000u, 0x05u);
+        AssertEq(ps2.Bus.Read32(0x1000_F000u), 0x0Au, "INTC_STAT write-1-to-clear");
+        ps2.Bus.Write32(0x1000_F010u, 0x03u);
+        ps2.Bus.Write32(0x1000_F010u, 0x01u);
+        AssertEq(ps2.Bus.Read32(0x1000_F010u), 0x02u, "INTC_MASK write-1-to-toggle");
+
+        // EE DMAC SPR_TO + SPR_FROM roundtrip
+        ps2.Bus.Write32(0x1000_E000u, 1u); // D_CTRL enable
+        ps2.Bus.Write128(0x0015_0000u, q);
+        ps2.Bus.Write32(0x1000_D410u, 0x0015_0000u); // SPR_TO MADR
+        ps2.Bus.Write32(0x1000_D420u, 1u);           // QWC = 1
+        ps2.Bus.Write32(0x1000_D480u, 0x0100u);      // SADR = 0x100
+        ps2.Bus.Write32(0x1000_D400u, 0x0100u);      // CHCR STR=1
+        Assert(ps2.Bus.Read128(0x7000_0100u) == q, "DMAC SPR_TO transfer");
+    }
+
+    private static void TestR5900Alu()
+    {
+        using var ps2 = new Ps2System();
+        const uint pc = 0x0010_0000u;
+
+        // addiu $t0, $zero, -5  (sign-extends to 64-bit)
+        // addiu $t1, $zero, 7
+        // mult  $t2, $t0, $t1   (R5900 writes lo to $t2 as well!)
+        // madd  $t3, $t1, $t1   (-35 + 49 = 14)
+        // plzcw $t4, $t0        (-5 = 0xFFFF_FFFB -> 29 leading sign bits - 1 = 28)
+        ps2.Bus.Write32(pc + 0, EncodeI(0x09, 0, 8, -5));
+        ps2.Bus.Write32(pc + 4, EncodeI(0x09, 0, 9, 7));
+        ps2.Bus.Write32(pc + 8, EncodeR(0x00, 8, 9, 10, 0, 0x18));
+        ps2.Bus.Write32(pc + 12, EncodeR(0x1C, 9, 9, 11, 0, 0x00));
+        ps2.Bus.Write32(pc + 16, EncodeR(0x1C, 8, 0, 12, 0, 0x04));
+
+        ps2.Ee.Reset(pc);
+        ps2.RunInstructions(5);
+
+        AssertEq(ps2.Ee.State.ReadGprS64(8), -5L, "ADDIU 64-bit sign-extend");
+        AssertEq(ps2.Ee.State.ReadGprS32(10), -35, "R5900 MULT rd write");
+        AssertEq(ps2.Ee.State.ReadGprS32(11), 14, "R5900 MADD rd write");
+        AssertEq(ps2.Ee.State.ReadGprU32(12), 28u, "R5900 PLZCW(-5)");
+    }
+
+    private static void TestR5900Mmi()
+    {
+        using var ps2 = new Ps2System();
+        const uint pc = 0x0010_0000u;
+
+        var vA = Vector128.Create(10u, 20u, 30u, 40u);
+        var vB = Vector128.Create(1u, 2u, 3u, 4u);
+        ps2.Bus.Write128(0x0020_0000u, vA);
+        ps2.Bus.Write128(0x0020_0010u, vB);
+
+        // lui $s0, 0x0020
+        // lq  $t0, 0($s0)
+        // lq  $t1, 16($s0)
+        // paddw $t2, $t0, $t1   (MMI0 sub=0x00 -> op=0x1C, shamt=0x00, funct=0x08)
+        // sq  $t2, 32($s0)
+        ps2.Bus.Write32(pc + 0, EncodeI(0x0F, 0, 16, 0x0020));
+        ps2.Bus.Write32(pc + 4, EncodeI(0x1E, 16, 8, 0));
+        ps2.Bus.Write32(pc + 8, EncodeI(0x1E, 16, 9, 16));
+        ps2.Bus.Write32(pc + 12, EncodeR(0x1C, 8, 9, 10, 0x00, 0x08));
+        ps2.Bus.Write32(pc + 16, EncodeI(0x1F, 16, 10, 32));
+
+        ps2.Ee.Reset(pc);
+        ps2.RunInstructions(5);
+
+        var expected = Vector128.Create(11u, 22u, 33u, 44u);
+        Assert(ps2.Bus.Read128(0x0020_0020u) == expected, "LQ + PADDW + SQ 128-bit result");
+    }
+
+    private static void TestBranches()
+    {
+        using var ps2 = new Ps2System();
+        const uint pc = 0x0010_0000u;
+
+        // 0: addiu $t0, $zero, 1
+        // 4: beql  $t0, $zero, +2   (NOT taken -> MUST nullify delay slot at +8!)
+        // 8: addiu $t1, $zero, 99   (nullified!)
+        // 12: bne  $t0, $zero, +1   (taken -> executes delay slot at +16, lands at +20)
+        // 16: addiu $t2, $zero, 42  (delay slot executes!)
+        // 20: addiu $t3, $zero, 7
+        ps2.Bus.Write32(pc + 0, EncodeI(0x09, 0, 8, 1));
+        ps2.Bus.Write32(pc + 4, EncodeI(0x14, 8, 0, 2));
+        ps2.Bus.Write32(pc + 8, EncodeI(0x09, 0, 9, 99));
+        ps2.Bus.Write32(pc + 12, EncodeI(0x05, 8, 0, 1));
+        ps2.Bus.Write32(pc + 16, EncodeI(0x09, 0, 10, 42));
+        ps2.Bus.Write32(pc + 20, EncodeI(0x09, 0, 11, 7));
+
+        ps2.Ee.Reset(pc);
+        ps2.RunInstructions(5);
+
+        AssertEq(ps2.Ee.State.ReadGprS32(9), 0, "BEQL delay slot nullified");
+        AssertEq(ps2.Ee.State.ReadGprS32(10), 42, "BNE delay slot executed");
+        AssertEq(ps2.Ee.State.ReadGprS32(11), 7, "BNE target executed");
+    }
+
+    private static void TestCop0AndExceptions()
+    {
+        using var ps2 = new Ps2System();
+        const uint pc = 0x0010_0000u;
+
+        // Clear BEV so exception vector is 0x8000_0180
+        ps2.Ee.Reset(pc);
+        ps2.Ee.State.Cop0[Cop0Reg.Status] = 0;
+
+        // Exception handler at 0x8000_0180:
+        // mfc0  $k0, EPC (14)
+        // addiu $k0, $k0, 4
+        // mtc0  $k0, EPC (14)
+        // addiu $v0, $zero, 123
+        // eret
+        const uint vec = 0x8000_0180u;
+        ps2.Bus.Write32(vec + 0, EncodeR(0x10, 0x00, 26, 14, 0, 0));
+        ps2.Bus.Write32(vec + 4, EncodeI(0x09, 26, 26, 4));
+        ps2.Bus.Write32(vec + 8, EncodeR(0x10, 0x04, 26, 14, 0, 0));
+        ps2.Bus.Write32(vec + 12, EncodeI(0x09, 0, 2, 123));
+        ps2.Bus.Write32(vec + 16, EncodeR(0x10, 0x10, 0, 0, 0, 0x18));
+
+        // Main code: syscall; addiu $v1, $zero, 55
+        ps2.Bus.Write32(pc + 0, 0x0000_000Cu);
+        ps2.Bus.Write32(pc + 4, EncodeI(0x09, 0, 3, 55));
+
+        ps2.RunInstructions(7);
+
+        AssertEq(ps2.Ee.State.ReadGprS32(2), 123, "Exception handler executed");
+        AssertEq(ps2.Ee.State.ReadGprS32(3), 55, "ERET resumed after SYSCALL");
+        AssertEq((ps2.Ee.State.Cop0[Cop0Reg.Status] & 2u), 0u, "EXL cleared by ERET");
+    }
+
+    private static void TestCop1Fpu()
+    {
+        using var ps2 = new Ps2System();
+        const uint pc = 0x0010_0000u;
+
+        // $f1 = 2.5f, $f2 = 4.0f, $f3 = 3.0f
+        // mula.s $f1, $f2      -> ACC = 10.0
+        // madd.s $f4, $f2, $f3 -> $f4 = 10.0 + 12.0 = 22.0
+        // cvt.w.s $f5, $f4     -> $f5 = 22
+        // mfc1 $t0, $f5
+        ps2.Ee.Reset(pc);
+        ps2.Ee.State.Fpr[1] = 2.5f;
+        ps2.Ee.State.Fpr[2] = 4.0f;
+        ps2.Ee.State.Fpr[3] = 3.0f;
+
+        ps2.Bus.Write32(pc + 0, EncodeR(0x11, 0x10, 2, 1, 0, 0x1A));  // mula.s $f1, $f2
+        ps2.Bus.Write32(pc + 4, EncodeR(0x11, 0x10, 3, 2, 4, 0x1C));  // madd.s $f4, $f2, $f3
+        ps2.Bus.Write32(pc + 8, EncodeR(0x11, 0x10, 0, 4, 5, 0x24));  // cvt.w.s $f5, $f4
+        ps2.Bus.Write32(pc + 12, EncodeR(0x11, 0x00, 8, 5, 0, 0x00)); // mfc1 $t0, $f5
+
+        ps2.RunInstructions(4);
+
+        AssertEq(ps2.Ee.State.ReadGprS32(8), 22, "FPU MULA.S + MADD.S + CVT.W.S");
+    }
+
+    private static void TestGifAndSoftwareGs()
+    {
+        using var ps2 = new Ps2System();
+        // Build a GIF PACKED A+D packet in EE RAM at 0x0012_0000:
+        // NLOOP=4, EOP=1, FLG=0 (PACKED), NREG=1, REGS=0xE (A+D)
+        const uint pktAddr = 0x0012_0000u;
+        ulong gifTagLo = 4ul | (1ul << 15) | (1ul << 60);
+        ulong gifTagHi = 0xEul; // A+D
+        ps2.Bus.Write128(pktAddr + 0, Vector128.Create(gifTagLo, gifTagHi).AsUInt32());
+
+        // 1) PRIM = 6 (Sprite)
+        ps2.Bus.Write128(pktAddr + 16, Vector128.Create(6ul, 0x00ul).AsUInt32());
+        // 2) RGBAQ = red (R=0xFF, G=0x10, B=0x20, A=0x80)
+        ps2.Bus.Write128(pktAddr + 32, Vector128.Create(0x802010FFul, 0x01ul).AsUInt32());
+        // 3) XYZ2 = (10, 20) in 12.4 fixed point
+        ulong xyz0 = ((10ul << 4) & 0xFFFFul) | (((20ul << 4) & 0xFFFFul) << 16);
+        ps2.Bus.Write128(pktAddr + 48, Vector128.Create(xyz0, 0x05ul).AsUInt32());
+        // 4) XYZ2 = (30, 40) in 12.4 fixed point -> kicks 20x20 sprite!
+        ulong xyz1 = ((30ul << 4) & 0xFFFFul) | (((40ul << 4) & 0xFFFFul) << 16);
+        ps2.Bus.Write128(pktAddr + 64, Vector128.Create(xyz1, 0x05ul).AsUInt32());
+
+        // Kick GIF PATH3 DMA (Normal mode, QWC=5)
+        ps2.Bus.Write32(0x1000_E000u, 1u);       // D_CTRL enable
+        ps2.Bus.Write32(0x1000_A010u, pktAddr);  // GIF MADR
+        ps2.Bus.Write32(0x1000_A020u, 5u);       // GIF QWC = 5
+        ps2.Bus.Write32(0x1000_A000u, 0x0101u);  // GIF CHCR DIR=1, STR=1
+
+        var fb = ps2.Gs.GetFrameBufferBgra32(out int w, out int h, out int stride);
+        AssertEq(w, 640, "GS FB width");
+        AssertEq(h, 448, "GS FB height");
+        int pxOff = 25 * stride + 15 * 4; // inside [10..30, 20..40]
+        AssertEq(fb[pxOff + 0], (byte)0x20, "GS sprite B");
+        AssertEq(fb[pxOff + 1], (byte)0x10, "GS sprite G");
+        AssertEq(fb[pxOff + 2], (byte)0xFF, "GS sprite R");
+    }
+
+    private static void TestVu1XgKick()
+    {
+        using var ps2 = new Ps2System();
+
+        // Place a 5-qword GIF PACKED A+D sprite packet at VU1 Data Memory qword 0 (0x1100_C000)
+        // Draws a green (R=0x10, G=0xEE, B=0x30) sprite at (50,60)-(80,90)
+        const uint vu1Data = 0x1100_C000u;
+        ps2.Bus.Write128(vu1Data + 0, Vector128.Create(4ul | (1ul << 15) | (1ul << 60), 0xEul).AsUInt32());
+        ps2.Bus.Write128(vu1Data + 16, Vector128.Create(6ul, 0x00ul).AsUInt32());               // PRIM = Sprite
+        ps2.Bus.Write128(vu1Data + 32, Vector128.Create(0x8030EE10ul, 0x01ul).AsUInt32());     // RGBAQ
+        ulong xyz0 = ((50ul << 4) & 0xFFFFul) | (((60ul << 4) & 0xFFFFul) << 16);
+        ulong xyz1 = ((80ul << 4) & 0xFFFFul) | (((90ul << 4) & 0xFFFFul) << 16);
+        ps2.Bus.Write128(vu1Data + 48, Vector128.Create(xyz0, 0x05ul).AsUInt32());
+        ps2.Bus.Write128(vu1Data + 64, Vector128.Create(xyz1, 0x05ul).AsUInt32());
+
+        // Write 2 VU1 64-bit instructions at VU1 Code Memory 0 (0x1100_8000):
+        // Instr 0: Lower = XGKICK vi00 (op=0x40, op2=0x6E -> shamt=0x1B, funct=0x3E), Upper = NOP + E-bit (0x4000_02FF)
+        // Instr 1: delay slot NOP
+        const uint vu1Code = 0x1100_8000u;
+        uint xgKickLower = (0x40u << 25) | (0x1Bu << 6) | 0x3Eu;
+        uint upperEndNop = 0x4000_02FFu;
+        ps2.Bus.Write32(vu1Code + 0, xgKickLower);
+        ps2.Bus.Write32(vu1Code + 4, upperEndNop);
+        ps2.Bus.Write32(vu1Code + 8, 0x8000_033Cu); // Lower NOP
+        ps2.Bus.Write32(vu1Code + 12, 0x0000_02FFu); // Upper NOP
+
+        // Kick VU1 via VIF1 MSCAL 0 (0x1400_0000)
+        ps2.Bus.Write32(0x1000_5000u, 0x1400_0000u);
+
+        AssertEq(ps2.Vu1.XgKicks, 1L, "VU1 XGKICK count");
+        var fb = ps2.Gs.GetFrameBufferBgra32(out _, out _, out int stride);
+        int off = 70 * stride + 60 * 4;
+        AssertEq(fb[off + 0], (byte)0x30, "VU1 sprite B");
+        AssertEq(fb[off + 1], (byte)0xEE, "VU1 sprite G");
+        AssertEq(fb[off + 2], (byte)0x10, "VU1 sprite R");
+    }
+
+    private static void TestSpu2Adpcm()
+    {
+        using var ps2 = new Ps2System();
+        var spu = ps2.IopBus.Spu2;
+
+        // Write a 16-byte PS-ADPCM block at SPU2 RAM offset 0x1000 (halfword addr 0x0800):
+        // shift=0, filter=0, flags=0x03 (loop end + repeat), non-zero nibbles
+        byte[] block = new byte[16];
+        block[0] = 0x00; // shift=0, filter=0
+        block[1] = 0x07; // loop start + repeat + loop end
+        for (int i = 2; i < 16; i++) block[i] = 0x35; // alternating +5, +3 nibbles
+        block.CopyTo(spu.SoundRam.Slice(0x1000, 16));
+
+        // Configure Core 0 Voice 0: SSA=0x0800, Pitch=0x1000 (48kHz), VolL/R=0x3FFF, KON0=1
+        spu.Write16(0x1F90_0000u, 0x3FFF); // VOL_L
+        spu.Write16(0x1F90_0002u, 0x3FFF); // VOL_R
+        spu.Write16(0x1F90_0004u, 0x1000); // PITCH
+        spu.Write16(0x1F90_01C0u, 0x0000); // SSAH
+        spu.Write16(0x1F90_01C2u, 0x0800); // SSAL
+        spu.Write16(0x1F90_01A0u, 0x0001); // KON0 voice 0
+
+        spu.GenerateFrame();
+        var pcm = spu.GetAudioBuffer(out int rate, out int ch);
+        AssertEq(rate, 48000, "SPU2 sample rate");
+        AssertEq(ch, 2, "SPU2 channels");
+        Assert(pcm[0] != 0 && pcm[1] != 0, "SPU2 decoded non-zero stereo PCM");
+    }
+
+    private static void TestDualShock2Sio2()
+    {
+        using var ps2 = new Ps2System();
+        var sio2 = ps2.IopBus.Sio2;
+
+        // Press Start (bit 3) and Cross (bit 14)
+        sio2.SetPadButtons(
+            select: false, start: true,
+            up: false, right: false, down: false, left: false,
+            l2: false, r2: false, l1: false, r1: false,
+            triangle: false, circle: false, cross: true, square: false);
+
+        // Send DualShock 2 Read Data (0x01, 0x42, 0x00, 0x00, 0x00) on Port 0
+        sio2.Write32(0x1F80_8200u, 0u); // SEND3[0]: port 0
+        byte[] cmd = [0x01, 0x42, 0x00, 0x00, 0x00];
+        foreach (byte b in cmd) sio2.Write32(0x1F80_8260u, b);
+        sio2.Write32(0x1F80_8268u, 1u); // CTRL start
+
+        AssertEq(sio2.Read32(0x1F80_826Cu), 0x1100u, "SIO2 RECV1 connected");
+        AssertEq(sio2.Read32(0x1F80_8264u), 0xFFu, "DS2 byte 0");
+        AssertEq(sio2.Read32(0x1F80_8264u), 0x73u, "DS2 analog ID");
+        AssertEq(sio2.Read32(0x1F80_8264u), 0x5Au, "DS2 header");
+        AssertEq(sio2.Read32(0x1F80_8264u), (uint)(0xFF & ~(1 << 3)), "DS2 Start pressed");
+        AssertEq(sio2.Read32(0x1F80_8264u), (uint)(0xFF & ~(1 << 6)), "DS2 Cross pressed");
+    }
+
+    private static void TestEeJitEquivalence()
+    {
+        uint RunLoop(bool useJit, out uint sum, out ulong instrs)
+        {
+            using var ps2 = new Ps2System();
+            ps2.UseJit = useJit;
+            const uint entry = 0x0010_0000u;
+            ps2.Bus.Write32(entry + 0, EncodeI(0x09, 8, 8, 1));        // addiu $t0, $t0, 1
+            ps2.Bus.Write32(entry + 4, EncodeI(0x05, 8, 9, -2));       // bne $t0, $t1, entry
+            ps2.Bus.Write32(entry + 8, EncodeR(0x00, 10, 8, 10, 0, 0x21)); // addu $t2, $t2, $t0 (delay slot)
+            ps2.Bus.Write32(entry + 12, 0x0000_000Cu);                 // syscall (halt)
+
+            ps2.Ee.Reset(entry);
+            ps2.Ee.State.WriteGprS32(9, 10000);
+            ps2.Ee.HleSyscallHandler = _ => { ps2.Ee.State.Halted = 1; return true; };
+
+            ps2.RunInstructions(100_000);
+            sum = ps2.Ee.State.ReadGprU32(10);
+            instrs = ps2.Ee.State.InstructionsExecuted;
+            return ps2.Ee.State.ReadGprU32(8);
+        }
+
+        uint interpCount = RunLoop(false, out uint interpSum, out ulong interpInstrs);
+        uint jitCount = RunLoop(true, out uint jitSum, out ulong jitInstrs);
+
+        AssertEq(jitCount, interpCount, "JIT loop counter");
+        AssertEq(jitSum, interpSum, "JIT loop sum");
+        AssertEq(jitInstrs, interpInstrs, "JIT instructions executed");
+    }
+
+    private static void TestElfEndToEnd()
+    {
+        // Build a valid 32-bit little-endian MIPS ELF in memory:
+        // Sums 1..10 in $s0 (= 55), prints "EutherEmotion OK!" via syscall 0x7F, exits via syscall 0x04.
+        const uint loadAddr = 0x0010_0000u;
+        const uint strAddr = loadAddr + 0x40u;
+
+        uint[] code =
+        [
+            EncodeI(0x09, 0, 16, 0),       // 00: addiu $s0, $zero, 0 (sum)
+            EncodeI(0x09, 0, 8, 1),        // 04: addiu $t0, $zero, 1 (i)
+            EncodeI(0x09, 0, 9, 11),       // 08: addiu $t1, $zero, 11 (limit)
+            // loop (0x0C):
+            EncodeR(0x00, 16, 8, 16, 0, 0x21), // 0C: addu $s0, $s0, $t0
+            EncodeI(0x09, 8, 8, 1),        // 10: addiu $t0, $t0, 1
+            EncodeI(0x05, 8, 9, -3),       // 14: bne $t0, $t1, loop
+            0u,                            // 18: nop (delay slot)
+            // print string at strAddr:
+            EncodeI(0x0F, 0, 4, (short)(strAddr >> 16)),       // 1C: lui $a0, 0x0010
+            EncodeI(0x0D, 4, 4, (short)(strAddr & 0xFFFF)),    // 20: ori $a0, $a0, 0x0040
+            EncodeI(0x09, 0, 3, 0x7F),     // 24: addiu $v1, $zero, 0x7F
+            0x0000_000Cu,                  // 28: syscall (debug print)
+            EncodeI(0x09, 0, 3, 0x04),     // 2C: addiu $v1, $zero, 0x04
+            0x0000_000Cu,                  // 30: syscall (Exit)
+        ];
+
+        byte[] payload = new byte[0x80];
+        for (int i = 0; i < code.Length; i++)
+            BinaryPrimitives.WriteUInt32LittleEndian(payload.AsSpan(i * 4, 4), code[i]);
+        Encoding.ASCII.GetBytes("EutherEmotion OK!\0").CopyTo(payload, 0x40);
+
+        byte[] elf = BuildMinimalMipsElf(loadAddr, payload);
+
+        using var ps2 = new Ps2System();
+        string output = string.Empty;
+        ps2.OnConsoleOutput = s => output += s;
+
+        var info = ps2.LoadElf(elf);
+        AssertEq(info.EntryPoint, loadAddr, "ELF entry point");
+        AssertEq(info.SegmentsLoaded, 1, "ELF segments loaded");
+
+        ps2.RunInstructions(1000);
+
+        AssertEq(ps2.Ee.State.Halted, (byte)1, "ELF halted cleanly");
+        AssertEq(ps2.Ee.State.ReadGprS32(16), 55, "ELF sum 1..10");
+        AssertEq(output, "EutherEmotion OK!", "ELF HLE console output");
+    }
+
+    private static byte[] BuildMinimalMipsElf(uint loadAddr, byte[] payload)
+    {
+        const int ehdrSize = 52;
+        const int phdrSize = 32;
+        const int dataOff = ehdrSize + phdrSize;
+        byte[] elf = new byte[dataOff + payload.Length];
+
+        // ELF header
+        elf[0] = 0x7F; elf[1] = (byte)'E'; elf[2] = (byte)'L'; elf[3] = (byte)'F';
+        elf[4] = 1; // ELFCLASS32
+        elf[5] = 1; // ELFDATA2LSB
+        elf[6] = 1; // EV_CURRENT
+        BinaryPrimitives.WriteUInt16LittleEndian(elf.AsSpan(16, 2), 2);         // ET_EXEC
+        BinaryPrimitives.WriteUInt16LittleEndian(elf.AsSpan(18, 2), 8);         // EM_MIPS
+        BinaryPrimitives.WriteUInt32LittleEndian(elf.AsSpan(20, 4), 1);         // EV_CURRENT
+        BinaryPrimitives.WriteUInt32LittleEndian(elf.AsSpan(24, 4), loadAddr);  // e_entry
+        BinaryPrimitives.WriteUInt32LittleEndian(elf.AsSpan(28, 4), ehdrSize);  // e_phoff
+        BinaryPrimitives.WriteUInt16LittleEndian(elf.AsSpan(40, 2), ehdrSize);  // e_ehsize
+        BinaryPrimitives.WriteUInt16LittleEndian(elf.AsSpan(42, 2), phdrSize);  // e_phentsize
+        BinaryPrimitives.WriteUInt16LittleEndian(elf.AsSpan(44, 2), 1);         // e_phnum
+
+        // Program header (PT_LOAD)
+        BinaryPrimitives.WriteUInt32LittleEndian(elf.AsSpan(ehdrSize + 0, 4), 1);                     // PT_LOAD
+        BinaryPrimitives.WriteUInt32LittleEndian(elf.AsSpan(ehdrSize + 4, 4), (uint)dataOff);         // p_offset
+        BinaryPrimitives.WriteUInt32LittleEndian(elf.AsSpan(ehdrSize + 8, 4), loadAddr);              // p_vaddr
+        BinaryPrimitives.WriteUInt32LittleEndian(elf.AsSpan(ehdrSize + 12, 4), loadAddr);             // p_paddr
+        BinaryPrimitives.WriteUInt32LittleEndian(elf.AsSpan(ehdrSize + 16, 4), (uint)payload.Length); // p_filesz
+        BinaryPrimitives.WriteUInt32LittleEndian(elf.AsSpan(ehdrSize + 20, 4), (uint)payload.Length); // p_memsz
+
+        payload.CopyTo(elf, dataOff);
+        return elf;
+    }
+
+    private static uint EncodeR(uint op, int rs, int rt, int rd, int sa, uint funct) =>
+        (op << 26) | ((uint)(rs & 31) << 21) | ((uint)(rt & 31) << 16) |
+        ((uint)(rd & 31) << 11) | ((uint)(sa & 31) << 6) | (funct & 0x3Fu);
+
+    private static uint EncodeI(uint op, int rs, int rt, short imm) =>
+        (op << 26) | ((uint)(rs & 31) << 21) | ((uint)(rt & 31) << 16) | (ushort)imm;
+}

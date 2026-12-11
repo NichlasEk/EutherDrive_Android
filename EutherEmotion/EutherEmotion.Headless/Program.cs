@@ -1,0 +1,204 @@
+using System.Diagnostics;
+using EutherEmotion.Core;
+using EutherEmotion.Core.Cpu;
+
+namespace EutherEmotion.Headless;
+
+internal static class Program
+{
+    public static int Main(string[] args)
+    {
+        if (args.Length == 0 || args.Contains("--help") || args.Contains("-h"))
+        {
+            PrintUsage();
+            return 0;
+        }
+
+        string? elfPath = null;
+        string? biosPath = null;
+        string? isoPath = null;
+        string? dumpPpm = null;
+        int maxSteps = 1_000_000;
+        bool trace = false;
+        bool logMmio = false;
+        bool bench = false;
+
+        for (int i = 0; i < args.Length; i++)
+        {
+            switch (args[i])
+            {
+                case "--elf" when i + 1 < args.Length:
+                    elfPath = args[++i];
+                    break;
+                case "--bios" when i + 1 < args.Length:
+                    biosPath = args[++i];
+                    break;
+                case "--iso" when i + 1 < args.Length:
+                    isoPath = args[++i];
+                    break;
+                case "--dump-ppm" when i + 1 < args.Length:
+                    dumpPpm = args[++i];
+                    break;
+                case "--steps" when i + 1 < args.Length:
+                    maxSteps = int.Parse(args[++i]);
+                    break;
+                case "--trace":
+                    trace = true;
+                    break;
+                case "--mmio":
+                    logMmio = true;
+                    break;
+                case "--bench":
+                    bench = true;
+                    break;
+            }
+        }
+
+        if (bench)
+        {
+            RunBenchmark();
+            return 0;
+        }
+
+        using var ps2 = new Ps2System();
+        ps2.OnConsoleOutput = msg => Console.Write(msg);
+        ps2.OnIopConsoleOutput = msg => Console.Write(msg);
+
+        if (logMmio)
+        {
+            int mmioCount = 0;
+            ps2.Bus.LogMmio = msg =>
+            {
+                if (mmioCount < 60)
+                    Console.WriteLine(msg);
+                mmioCount++;
+            };
+            int iopMmioCount = 0;
+            ps2.IopBus.LogMmio = msg =>
+            {
+                if (msg.Contains("SIF") || iopMmioCount < 20)
+                    Console.WriteLine(msg);
+                iopMmioCount++;
+            };
+        }
+
+        if (trace)
+            ps2.Ee.TraceHook = (pc, instr) => Console.WriteLine($"{pc:X8}: {instr:X8}  {EeDisassembler.Disassemble(pc, instr)}");
+
+        ps2.Ee.UnimplementedHook = (pc, instr, name) =>
+            Console.WriteLine($"[WARN] Unimplemented {name} at 0x{pc:X8} (0x{instr:X8})");
+
+        if (elfPath != null)
+        {
+            var info = ps2.LoadElf(elfPath);
+            Console.WriteLine($"Loaded ELF '{elfPath}': entry=0x{info.EntryPoint:X8}, segments={info.SegmentsLoaded}, bytes={info.TotalBytesLoaded}");
+        }
+        else if (isoPath != null && biosPath != null)
+        {
+            var (disc, elf, bootSteps) = ps2.LoadIsoWithBios(isoPath, biosPath);
+            Console.WriteLine($"Fast-Booted ISO '{isoPath}' with BIOS (kernel ready in {bootSteps:N0} steps): vol='{disc.VolumeId}', boot='{disc.BootElfPath}', entry=0x{elf.EntryPoint:X8}, bytes={elf.TotalBytesLoaded:N0}");
+        }
+        else if (isoPath != null)
+        {
+            var (disc, elf) = ps2.LoadIso(isoPath);
+            Console.WriteLine($"Loaded ISO '{isoPath}': vol='{disc.VolumeId}', boot='{disc.BootElfPath}', vmode={disc.VideoMode}, sector={disc.SectorSize}, entry=0x{elf.EntryPoint:X8}, bytes={elf.TotalBytesLoaded:N0}");
+        }
+        else if (biosPath != null)
+        {
+            ps2.LoadBios(biosPath);
+            Console.WriteLine($"Loaded BIOS '{biosPath}': entry=0x{ps2.Ee.State.Pc:X8}");
+        }
+        else
+        {
+            PrintUsage();
+            return 1;
+        }
+
+        var sw = Stopwatch.StartNew();
+        int executed = ps2.RunInstructions(maxSteps);
+        sw.Stop();
+
+        double mips = sw.Elapsed.TotalSeconds > 0 ? (executed / sw.Elapsed.TotalSeconds) / 1_000_000.0 : 0;
+        uint epc;
+        unsafe { epc = ps2.Ee.State.Cop0[Cop0Reg.Epc]; }
+        Console.WriteLine($"Stopped: executed={executed:N0} instructions in {sw.Elapsed.TotalMilliseconds:F2} ms ({mips:F2} MIPS), EE_PC=0x{ps2.Ee.State.Pc:X8}, EPC=0x{epc:X8}, IOP_PC=0x{ps2.Iop.Pc:X8}, SIF(msflg=0x{ps2.Sif.MsFlg:X}, smflg=0x{ps2.Sif.SmFlg:X}, ctrl=0x{ps2.Sif.Ctrl:X}), GS_Prims={(ps2.Gs as EutherEmotion.Core.Video.SoftwareGsRenderer)?.PrimitivesDrawn ?? 0}, Halted={ps2.Ee.State.Halted}");
+        if (logMmio)
+        {
+            Console.WriteLine($"  EE  INTC(stat=0x{ps2.Intc.Stat:X}, mask=0x{ps2.Intc.Mask:X}) DMAC(ctrl=0x{ps2.Dmac.Ctrl:X}, stat=0x{ps2.Dmac.Stat:X}) SIF0(chcr=0x{ps2.Dmac.GetChannel(EutherEmotion.Core.Hardware.DmaChannelId.Sif0).Chcr:X}, qwc=0x{ps2.Dmac.GetChannel(EutherEmotion.Core.Hardware.DmaChannelId.Sif0).Qwc:X}) SIF1(chcr=0x{ps2.Dmac.GetChannel(EutherEmotion.Core.Hardware.DmaChannelId.Sif1).Chcr:X})");
+            Console.WriteLine($"  IOP INTC(stat=0x{ps2.IopBus.IStat:X}, mask=0x{ps2.IopBus.IMask:X}, ctrl=0x{ps2.IopBus.ICtrl:X}) SIF0_words={ps2.Sif.Sif0WordCount} SIF1_words={ps2.Sif.Sif1WordCount} $v1=0x{ps2.Iop.Gpr[3]:X8} $a0=0x{ps2.Iop.Gpr[4]:X8} COP0_SR=0x{ps2.Iop.Cop0[12]:X8}");
+            Console.WriteLine("  EE code:");
+            for (int off = -16; off <= 20; off += 4)
+            {
+                uint a = (uint)(ps2.Ee.State.Pc + off);
+                Console.WriteLine($"    {(off == 0 ? ">" : " ")} {a:X8}: {ps2.Bus.Read32(a):X8}  {EeDisassembler.Disassemble(a, ps2.Bus.Read32(a))}");
+            }
+            Console.WriteLine("  IOP code:");
+            for (int off = -48; off <= 20; off += 4)
+            {
+                uint a = (uint)(ps2.Iop.Pc + off);
+                Console.WriteLine($"    {(off == 0 ? ">" : " ")} {a:X8}: {ps2.IopBus.Read32(a):X8}  {EeDisassembler.Disassemble(a, ps2.IopBus.Read32(a))}");
+            }
+        }
+        if (dumpPpm != null)
+        {
+            var fb = ps2.Gs.GetFrameBufferBgra32(out int w, out int h, out int stride);
+            using var fs = File.Create(dumpPpm);
+            var header = System.Text.Encoding.ASCII.GetBytes($"P6\n{w} {h}\n255\n");
+            fs.Write(header);
+            byte[] row = new byte[w * 3];
+            for (int y = 0; y < h; y++)
+            {
+                int srcRow = y * stride;
+                for (int x = 0; x < w; x++)
+                {
+                    row[x * 3 + 0] = fb[srcRow + x * 4 + 2]; // R
+                    row[x * 3 + 1] = fb[srcRow + x * 4 + 1]; // G
+                    row[x * 3 + 2] = fb[srcRow + x * 4 + 0]; // B
+                }
+                fs.Write(row);
+            }
+            Console.WriteLine($"Dumped GS framebuffer ({w}x{h}) to '{dumpPpm}'.");
+        }
+
+        return 0;
+    }
+
+    private static void RunBenchmark()
+    {
+        RunBenchmarkMode(useJit: false, "EE Interpreter");
+        RunBenchmarkMode(useJit: true, "EE IL-JIT     ");
+    }
+
+    private static void RunBenchmarkMode(bool useJit, string label)
+    {
+        using var ps2 = new Ps2System();
+        ps2.Reset();
+        ps2.UseJit = useJit;
+
+        const uint entry = 0x0010_0000u;
+        ps2.Bus.Write32(entry + 0, 0x2508_0001u); // addiu $t0, $t0, 1
+        ps2.Bus.Write32(entry + 4, 0x1509_FFFEu); // bne $t0, $t1, -2
+        ps2.Bus.Write32(entry + 8, 0x0148_5021u); // addu $t2, $t2, $t0
+        ps2.Bus.Write32(entry + 12, 0x0000_000Cu); // syscall
+
+        ps2.Ee.Reset(entry);
+        ps2.Ee.State.WriteGprS32(9, 10_000_000); // $t1 = 10M iterations (~30M instructions)
+        ps2.Ee.HleSyscallHandler = _ => { ps2.Ee.State.Halted = 1; return true; };
+
+        var sw = Stopwatch.StartNew();
+        int ran = ps2.RunInstructions(40_000_000);
+        sw.Stop();
+
+        double mips = (ran / sw.Elapsed.TotalSeconds) / 1_000_000.0;
+        Console.WriteLine($"{label} Benchmark: {ran:N0} instr in {sw.Elapsed.TotalMilliseconds:F1} ms => {mips:F2} MIPS ($t0={ps2.Ee.State.ReadGprU32(8)}, $t2=0x{ps2.Ee.State.ReadGprU32(10):X8})");
+    }
+
+    private static void PrintUsage()
+    {
+        Console.WriteLine("EutherEmotion.Headless - PS2 Emulator CLI");
+        Console.WriteLine("Usage:");
+        Console.WriteLine("  --elf <path>   [--steps N] [--trace]");
+        Console.WriteLine("  --bios <path>  [--steps N] [--trace]");
+        Console.WriteLine("  --bench        Run EE interpreter speed benchmark");
+    }
+}

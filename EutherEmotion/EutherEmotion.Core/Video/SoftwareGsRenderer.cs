@@ -1,0 +1,491 @@
+using System.Runtime.CompilerServices;
+
+namespace EutherEmotion.Core.Video;
+
+/// <summary>
+/// Software Graphics Synthesizer (GS) backend with 4 MB VRAM,
+/// host-to-local transfers (HWREG), 2D/3D primitive rasterization (Points, Lines,
+/// Triangles, Sprites), and BGRA32 scanout for EutherDrive.
+/// </summary>
+public sealed class SoftwareGsRenderer : IGsRenderer
+{
+    public const int VramSize = 4 * 1024 * 1024;
+    public const int DefaultWidth = 640;
+    public const int DefaultHeight = 448;
+
+    private readonly byte[] _vram = new byte[VramSize];
+    private readonly byte[] _frameBuffer = new byte[DefaultWidth * DefaultHeight * 4];
+
+    // Privileged registers
+    public ulong Pmode { get; private set; }
+    public ulong Smode2 { get; private set; }
+    public ulong DispFb1 { get; private set; }
+    public ulong Display1 { get; private set; }
+    public ulong DispFb2 { get; private set; }
+    public ulong Display2 { get; private set; }
+    public ulong BgColor { get; private set; }
+    public ulong Csr { get; private set; }
+    public ulong Imr { get; private set; }
+    public ulong BusDir { get; private set; }
+    public ulong SigLblId { get; private set; }
+
+    // Internal GS drawing state (contexts 0 & 1)
+    private uint _prim;
+    private byte _curR, _curG, _curB, _curA;
+
+    private readonly uint[] _fbBase = new uint[2];   // FBP * 2048 words = FBP * 8192 bytes
+    private readonly int[] _fbWidth = [640, 640];    // FBW * 64 pixels
+    private readonly uint[] _fbPsm = new uint[2];
+    private readonly int[] _xyOffX = new int[2];     // 12.4 fixed point
+    private readonly int[] _xyOffY = new int[2];
+    private readonly int[] _scax0 = [0, 0];
+    private readonly int[] _scax1 = [639, 639];
+    private readonly int[] _scay0 = [0, 0];
+    private readonly int[] _scay1 = [447, 447];
+
+    // Vertex queue (up to 3 vertices for triangles/strips)
+    private struct Vertex
+    {
+        public int X, Y;
+        public byte R, G, B, A;
+    }
+
+    private readonly Vertex[] _vQueue = new Vertex[3];
+    private int _vCount;
+
+    // Host-to-local transfer state (BITBLTBUF / TRXPOS / TRXREG / TRXDIR / HWREG)
+    private uint _dbp;   // Destination base pointer (in 64-word blocks -> *256 bytes)
+    private int _dbw;    // Destination buffer width (in pixels)
+    private uint _dpsm;
+    private int _dsax, _dsay;
+    private int _rrw, _rrh;
+    private int _trxX, _trxY;
+    private bool _trxActive;
+
+    public long PrimitivesDrawn { get; private set; }
+    public Span<byte> Vram => _vram;
+
+    public void Reset()
+    {
+        Array.Clear(_vram);
+        Array.Clear(_frameBuffer);
+        Pmode = 0;
+        Smode2 = 0;
+        DispFb1 = 0;
+        Display1 = 0;
+        DispFb2 = 0;
+        Display2 = 0;
+        BgColor = 0;
+        Csr = 0x551B_4000u;
+        Imr = 0x0000_7F00u;
+        BusDir = 0;
+        SigLblId = 0;
+
+        _prim = 0;
+        _curR = _curG = _curB = _curA = 0x80;
+        _fbBase[0] = _fbBase[1] = 0;
+        _fbWidth[0] = _fbWidth[1] = 640;
+        _fbPsm[0] = _fbPsm[1] = 0;
+        _xyOffX[0] = _xyOffX[1] = 0;
+        _xyOffY[0] = _xyOffY[1] = 0;
+        _scax0[0] = _scax0[1] = 0;
+        _scax1[0] = _scax1[1] = 639;
+        _scay0[0] = _scay0[1] = 0;
+        _scay1[0] = _scay1[1] = 447;
+        _vCount = 0;
+        _trxActive = false;
+        PrimitivesDrawn = 0;
+    }
+
+    public ulong ReadPrivilegedRegister(uint paddr) => paddr switch
+    {
+        0x1200_0000 => Pmode,
+        0x1200_0020 => Smode2,
+        0x1200_0070 => DispFb1,
+        0x1200_0080 => Display1,
+        0x1200_0090 => DispFb2,
+        0x1200_00A0 => Display2,
+        0x1200_00E0 => BgColor,
+        0x1200_1000 => Csr,
+        0x1200_1010 => Imr,
+        0x1200_1040 => BusDir,
+        0x1200_1080 => SigLblId,
+        _ => 0
+    };
+
+    public void WritePrivilegedRegister(uint paddr, ulong value)
+    {
+        switch (paddr)
+        {
+            case 0x1200_0000: Pmode = value; break;
+            case 0x1200_0020: Smode2 = value; break;
+            case 0x1200_0070: DispFb1 = value; break;
+            case 0x1200_0080: Display1 = value; break;
+            case 0x1200_0090: DispFb2 = value; break;
+            case 0x1200_00A0: Display2 = value; break;
+            case 0x1200_00E0: BgColor = value; break;
+            case 0x1200_1000:
+                Csr &= ~(value & 0x1Ful);
+                if ((value & (1ul << 9)) != 0)
+                    Reset();
+                break;
+            case 0x1200_1010: Imr = value; break;
+            case 0x1200_1040: BusDir = value; break;
+            case 0x1200_1080: SigLblId = value; break;
+        }
+    }
+
+    public void WriteInternalRegister(byte reg, ulong value)
+    {
+        switch (reg)
+        {
+            case 0x00: // PRIM
+                _prim = (uint)(value & 0x7FFu);
+                _vCount = 0;
+                break;
+
+            case 0x01: // RGBAQ
+                _curR = (byte)(value & 0xFFu);
+                _curG = (byte)((value >> 8) & 0xFFu);
+                _curB = (byte)((value >> 16) & 0xFFu);
+                _curA = (byte)((value >> 24) & 0xFFu);
+                break;
+
+            case 0x04: // XYZF2
+            case 0x05: // XYZ2
+                PushVertex(value, kick: true);
+                break;
+
+            case 0x0C: // XYZF3 (no kick)
+            case 0x0D: // XYZ3 (no kick)
+                PushVertex(value, kick: false);
+                break;
+
+            case 0x18: // XYOFFSET_1
+            case 0x19: // XYOFFSET_2
+            {
+                int ctx = reg - 0x18;
+                _xyOffX[ctx] = (int)(value & 0xFFFFu);
+                _xyOffY[ctx] = (int)((value >> 32) & 0xFFFFu);
+                break;
+            }
+
+            case 0x40: // SCISSOR_1
+            case 0x41: // SCISSOR_2
+            {
+                int ctx = reg - 0x40;
+                _scax0[ctx] = (int)(value & 0x7FFu);
+                _scax1[ctx] = (int)((value >> 16) & 0x7FFu);
+                _scay0[ctx] = (int)((value >> 32) & 0x7FFu);
+                _scay1[ctx] = (int)((value >> 48) & 0x7FFu);
+                break;
+            }
+
+            case 0x4C: // FRAME_1
+            case 0x4D: // FRAME_2
+            {
+                int ctx = reg - 0x4C;
+                _fbBase[ctx] = (uint)(value & 0x1FFu) * 8192u;
+                int fbw = (int)((value >> 16) & 0x3Fu) * 64;
+                _fbWidth[ctx] = fbw > 0 ? fbw : 640;
+                _fbPsm[ctx] = (uint)((value >> 24) & 0x3Fu);
+                break;
+            }
+
+            case 0x50: // BITBLTBUF
+                _dbp = (uint)((value >> 32) & 0x3FFFu) * 256u;
+                _dbw = Math.Max(64, (int)((value >> 48) & 0x3Fu) * 64);
+                _dpsm = (uint)((value >> 56) & 0x3Fu);
+                break;
+
+            case 0x51: // TRXPOS
+                _dsax = (int)((value >> 32) & 0x7FFu);
+                _dsay = (int)((value >> 48) & 0x7FFu);
+                break;
+
+            case 0x52: // TRXREG
+                _rrw = (int)(value & 0xFFFu);
+                _rrh = (int)((value >> 32) & 0xFFFu);
+                break;
+
+            case 0x53: // TRXDIR
+                if ((value & 3u) == 0) // Host -> Local
+                {
+                    _trxX = 0;
+                    _trxY = 0;
+                    _trxActive = _rrw > 0 && _rrh > 0;
+                }
+                else
+                {
+                    _trxActive = false;
+                }
+                break;
+
+            case 0x54: // HWREG (64-bit host-to-local pixel data)
+                if (_trxActive)
+                    WriteHostToLocal64(value);
+                break;
+        }
+    }
+
+    private void WriteHostToLocal64(ulong data)
+    {
+        if (_dpsm == 0 || _dpsm == 1) // PSMCT32 / PSMCT24
+        {
+            for (int i = 0; i < 2 && _trxActive; i++)
+            {
+                uint px = (uint)(data >> (i * 32));
+                WriteVramPixel32(_dbp, _dbw, _dsax + _trxX, _dsay + _trxY, px);
+                AdvanceTrx();
+            }
+        }
+        else // 16-bit PSMCT16
+        {
+            for (int i = 0; i < 4 && _trxActive; i++)
+            {
+                ushort px16 = (ushort)(data >> (i * 16));
+                WriteVramPixel32(_dbp, _dbw, _dsax + _trxX, _dsay + _trxY, ExpandRgb5551(px16));
+                AdvanceTrx();
+            }
+        }
+    }
+
+    private void AdvanceTrx()
+    {
+        _trxX++;
+        if (_trxX >= _rrw)
+        {
+            _trxX = 0;
+            _trxY++;
+            if (_trxY >= _rrh)
+                _trxActive = false;
+        }
+    }
+
+    private void PushVertex(ulong xyz, bool kick)
+    {
+        int ctx = (int)((_prim >> 9) & 1u);
+        int rawX = (int)(xyz & 0xFFFFu);
+        int rawY = (int)((xyz >> 16) & 0xFFFFu);
+
+        var v = new Vertex
+        {
+            X = (rawX - _xyOffX[ctx]) >> 4,
+            Y = (rawY - _xyOffY[ctx]) >> 4,
+            R = _curR,
+            G = _curG,
+            B = _curB,
+            A = _curA
+        };
+
+        uint primType = _prim & 7u;
+        if (_vCount < 3)
+        {
+            _vQueue[_vCount++] = v;
+        }
+        else
+        {
+            _vQueue[0] = _vQueue[1];
+            _vQueue[1] = _vQueue[2];
+            _vQueue[2] = v;
+        }
+
+        if (!kick) return;
+
+        switch (primType)
+        {
+            case 0: // Point
+                PlotPixel(ctx, v.X, v.Y, v.R, v.G, v.B, v.A);
+                _vCount = 0;
+                PrimitivesDrawn++;
+                break;
+
+            case 1: // Line
+            case 2: // Line Strip
+                if (_vCount >= 2)
+                {
+                    DrawLine(ctx, _vQueue[0], _vQueue[1]);
+                    PrimitivesDrawn++;
+                    if (primType == 1) _vCount = 0;
+                    else { _vQueue[0] = _vQueue[1]; _vCount = 1; }
+                }
+                break;
+
+            case 3: // Triangle
+            case 4: // Triangle Strip
+            case 5: // Triangle Fan
+                if (_vCount >= 3)
+                {
+                    DrawTriangle(ctx, _vQueue[0], _vQueue[1], _vQueue[2]);
+                    PrimitivesDrawn++;
+                    if (primType == 3) _vCount = 0;
+                    else if (primType == 4) { _vQueue[0] = _vQueue[1]; _vQueue[1] = _vQueue[2]; _vCount = 2; }
+                    else { _vQueue[1] = _vQueue[2]; _vCount = 2; }
+                }
+                break;
+
+            case 6: // Sprite (axis-aligned rectangle)
+                if (_vCount >= 2)
+                {
+                    DrawSprite(ctx, _vQueue[0], _vQueue[1]);
+                    _vCount = 0;
+                    PrimitivesDrawn++;
+                }
+                break;
+        }
+    }
+
+    private void DrawSprite(int ctx, Vertex v0, Vertex v1)
+    {
+        int x0 = Math.Max(Math.Min(v0.X, v1.X), _scax0[ctx]);
+        int x1 = Math.Min(Math.Max(v0.X, v1.X), _scax1[ctx] + 1);
+        int y0 = Math.Max(Math.Min(v0.Y, v1.Y), _scay0[ctx]);
+        int y1 = Math.Min(Math.Max(v0.Y, v1.Y), _scay1[ctx] + 1);
+
+        uint rgba = PackRgba(v1.R, v1.G, v1.B, v1.A);
+        uint baseAddr = _fbBase[ctx];
+        int width = _fbWidth[ctx];
+
+        for (int y = y0; y < y1; y++)
+            for (int x = x0; x < x1; x++)
+                WriteVramPixel32(baseAddr, width, x, y, rgba);
+    }
+
+    private void DrawLine(int ctx, Vertex v0, Vertex v1)
+    {
+        int x0 = v0.X, y0 = v0.Y, x1 = v1.X, y1 = v1.Y;
+        int dx = Math.Abs(x1 - x0), sx = x0 < x1 ? 1 : -1;
+        int dy = -Math.Abs(y1 - y0), sy = y0 < y1 ? 1 : -1;
+        int err = dx + dy;
+        while (true)
+        {
+            PlotPixel(ctx, x0, y0, v1.R, v1.G, v1.B, v1.A);
+            if (x0 == x1 && y0 == y1) break;
+            int e2 = 2 * err;
+            if (e2 >= dy) { err += dy; x0 += sx; }
+            if (e2 <= dx) { err += dx; y0 += sy; }
+        }
+    }
+
+    private void DrawTriangle(int ctx, Vertex v0, Vertex v1, Vertex v2)
+    {
+        int minX = Math.Max(Math.Min(v0.X, Math.Min(v1.X, v2.X)), _scax0[ctx]);
+        int maxX = Math.Min(Math.Max(v0.X, Math.Max(v1.X, v2.X)), _scax1[ctx]);
+        int minY = Math.Max(Math.Min(v0.Y, Math.Min(v1.Y, v2.Y)), _scay0[ctx]);
+        int maxY = Math.Min(Math.Max(v0.Y, Math.Max(v1.Y, v2.Y)), _scay1[ctx]);
+
+        long area = Edge(v0.X, v0.Y, v1.X, v1.Y, v2.X, v2.Y);
+        if (area == 0) return;
+
+        bool flip = area < 0;
+        if (flip) area = -area;
+
+        uint baseAddr = _fbBase[ctx];
+        int width = _fbWidth[ctx];
+
+        for (int y = minY; y <= maxY; y++)
+        {
+            for (int x = minX; x <= maxX; x++)
+            {
+                long w0 = Edge(v1.X, v1.Y, v2.X, v2.Y, x, y);
+                long w1 = Edge(v2.X, v2.Y, v0.X, v0.Y, x, y);
+                long w2 = Edge(v0.X, v0.Y, v1.X, v1.Y, x, y);
+                if (flip) { w0 = -w0; w1 = -w1; w2 = -w2; }
+                if (w0 < 0 || w1 < 0 || w2 < 0) continue;
+
+                byte r = (byte)((w0 * v0.R + w1 * v1.R + w2 * v2.R) / area);
+                byte g = (byte)((w0 * v0.G + w1 * v1.G + w2 * v2.G) / area);
+                byte b = (byte)((w0 * v0.B + w1 * v1.B + w2 * v2.B) / area);
+                byte a = (byte)((w0 * v0.A + w1 * v1.A + w2 * v2.A) / area);
+                WriteVramPixel32(baseAddr, width, x, y, PackRgba(r, g, b, a));
+            }
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static long Edge(int ax, int ay, int bx, int by, int cx, int cy) =>
+        (long)(cx - ax) * (by - ay) - (long)(cy - ay) * (bx - ax);
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void PlotPixel(int ctx, int x, int y, byte r, byte g, byte b, byte a)
+    {
+        if (x < _scax0[ctx] || x > _scax1[ctx] || y < _scay0[ctx] || y > _scay1[ctx])
+            return;
+        WriteVramPixel32(_fbBase[ctx], _fbWidth[ctx], x, y, PackRgba(r, g, b, a));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint PackRgba(byte r, byte g, byte b, byte a) =>
+        (uint)(r | (g << 8) | (b << 16) | (a << 24));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint ExpandRgb5551(ushort px16)
+    {
+        byte r = (byte)((px16 & 0x1F) << 3);
+        byte g = (byte)(((px16 >> 5) & 0x1F) << 3);
+        byte b = (byte)(((px16 >> 10) & 0x1F) << 3);
+        byte a = (byte)((px16 & 0x8000) != 0 ? 0x80 : 0x00);
+        return PackRgba(r, g, b, a);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void WriteVramPixel32(uint baseAddr, int stridePixels, int x, int y, uint rgba)
+    {
+        if (x < 0 || y < 0) return;
+        uint byteOff = (baseAddr + (uint)((y * stridePixels + x) * 4)) & (VramSize - 4u);
+        _vram[byteOff] = (byte)rgba;
+        _vram[byteOff + 1] = (byte)(rgba >> 8);
+        _vram[byteOff + 2] = (byte)(rgba >> 16);
+        _vram[byteOff + 3] = (byte)(rgba >> 24);
+    }
+
+    public ReadOnlySpan<byte> GetFrameBufferBgra32(out int width, out int height, out int stride)
+    {
+        width = DefaultWidth;
+        height = DefaultHeight;
+        stride = DefaultWidth * 4;
+
+        // Choose active circuit (EN2 or EN1) from PMODE; fall back to DispFb1/fb0
+        bool en1 = (Pmode & 1ul) != 0;
+        bool en2 = (Pmode & 2ul) != 0;
+        ulong dispFb = en2 ? DispFb2 : DispFb1;
+
+        uint baseAddr = (uint)(dispFb & 0x1FFu) * 8192u;
+        int fbw = (int)((dispFb >> 9) & 0x3Fu) * 64;
+        if (fbw <= 0) fbw = _fbWidth[0];
+
+        if (!en1 && !en2 && PrimitivesDrawn == 0)
+        {
+            // Fill with BGCOLOR when no circuit is enabled yet
+            byte r = (byte)(BgColor & 0xFFu);
+            byte g = (byte)((BgColor >> 8) & 0xFFu);
+            byte b = (byte)((BgColor >> 16) & 0xFFu);
+            for (int i = 0; i < _frameBuffer.Length; i += 4)
+            {
+                _frameBuffer[i] = b;
+                _frameBuffer[i + 1] = g;
+                _frameBuffer[i + 2] = r;
+                _frameBuffer[i + 3] = 0xFF;
+            }
+            return _frameBuffer;
+        }
+
+        for (int y = 0; y < height; y++)
+        {
+            int dstRow = y * stride;
+            for (int x = 0; x < width; x++)
+            {
+                uint src = (baseAddr + (uint)((y * fbw + x) * 4)) & (VramSize - 4u);
+                int dst = dstRow + x * 4;
+                _frameBuffer[dst] = _vram[src + 2];     // B
+                _frameBuffer[dst + 1] = _vram[src + 1]; // G
+                _frameBuffer[dst + 2] = _vram[src];     // R
+                _frameBuffer[dst + 3] = 0xFF;           // A
+            }
+        }
+
+        return _frameBuffer;
+    }
+
+    public void Dispose() { }
+}

@@ -1,0 +1,237 @@
+using System.Runtime.CompilerServices;
+
+namespace EutherEmotion.Core.Iop;
+
+/// <summary>
+/// PlayStation 2 I/O Processor (MIPS R3000A @ ~36.864 MHz, PRId = 0x0000_001F).
+/// Shares the 4 MB BIOS ROM with the EE and boots in parallel from 0xBFC0_0000.
+/// </summary>
+public sealed class IopCpu
+{
+    public readonly uint[] Gpr = new uint[32];
+    public readonly uint[] Cop0 = new uint[32];
+    public uint Hi;
+    public uint Lo;
+    public uint Pc;
+    public uint BranchTarget;
+    public bool BranchPending;
+    public bool InDelaySlot;
+    public ulong InstructionsExecuted;
+
+    public IopBus Bus { get; }
+
+    public IopCpu(IopBus bus)
+    {
+        Bus = bus;
+        Reset();
+    }
+
+    public void Reset()
+    {
+        Array.Clear(Gpr);
+        Array.Clear(Cop0);
+        Hi = 0;
+        Lo = 0;
+        Pc = 0xBFC0_0000u;
+        BranchTarget = 0;
+        BranchPending = false;
+        InDelaySlot = false;
+        InstructionsExecuted = 0;
+
+        Cop0[12] = 0x0040_0000u; // Status: BEV=1
+        Cop0[15] = 0x0000_001Fu; // PRId: PS2 IOP (distinct from PS1 0x0000_0002 & EE 0x0000_2E20)
+    }
+
+    public void RunBlock(int instructions)
+    {
+        for (int i = 0; i < instructions; i++)
+            Step();
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    public void Step()
+    {
+        // Check external interrupt (IP2)
+        if (Bus.IsInterruptPending)
+            Cop0[13] |= 1u << 10;
+        else
+            Cop0[13] &= ~(1u << 10);
+
+        uint status = Cop0[12];
+        if (!BranchPending && (status & 1u) != 0 && (status & Cop0[13] & 0xFF00u) != 0)
+        {
+            RaiseException(0, Pc, false);
+        }
+
+        uint pc = Pc;
+        uint instr = Bus.Read32(pc);
+
+        bool wasBranch = BranchPending;
+        uint target = BranchTarget;
+        InDelaySlot = wasBranch;
+        BranchPending = false;
+        Pc = pc + 4;
+
+        // Cache-isolation check (IsC bit 16 of Status) — skip RAM writes when isolating cache
+        Execute(pc, instr, (Cop0[12] & (1u << 16)) != 0);
+        Gpr[0] = 0;
+
+        if (wasBranch)
+            Pc = target;
+
+        InDelaySlot = false;
+        InstructionsExecuted++;
+    }
+
+    private void RaiseException(uint code, uint faultingPc, bool inDelaySlot)
+    {
+        uint status = Cop0[12];
+        Cop0[12] = (status & ~0x3Fu) | ((status & 0x0Fu) << 2);
+        Cop0[14] = inDelaySlot ? faultingPc - 4 : faultingPc;
+        Cop0[13] = (Cop0[13] & ~0x8000_007Cu) | (inDelaySlot ? 0x8000_0000u : 0u) | ((code & 0x1Fu) << 2);
+        BranchPending = false;
+        Pc = (status & (1u << 22)) != 0 ? 0xBFC0_0180u : 0x8000_0080u;
+    }
+
+    private void Execute(uint pc, uint instr, bool isCacheIsolated)
+    {
+        if (instr == 0) return;
+
+        uint op = instr >> 26;
+        int rs = (int)((instr >> 21) & 0x1F);
+        int rt = (int)((instr >> 16) & 0x1F);
+        int rd = (int)((instr >> 11) & 0x1F);
+        int shamt = (int)((instr >> 6) & 0x1F);
+        uint funct = instr & 0x3F;
+        short simm = (short)(instr & 0xFFFF);
+        uint uimm = instr & 0xFFFF;
+
+        switch (op)
+        {
+            case 0x00: ExecuteSpecial(pc, rs, rt, rd, shamt, funct); break;
+            case 0x01: // REGIMM
+            {
+                bool bgez = (rt & 1) != 0;
+                bool link = (rt & 0x1E) == 0x10;
+                bool cond = bgez ? (int)Gpr[rs] >= 0 : (int)Gpr[rs] < 0;
+                if (link) Gpr[31] = pc + 8;
+                if (cond) { BranchPending = true; BranchTarget = (uint)(pc + 4 + (simm << 2)); }
+                break;
+            }
+            case 0x02: BranchPending = true; BranchTarget = ((pc + 4) & 0xF000_0000u) | ((instr & 0x03FF_FFFFu) << 2); break;
+            case 0x03: Gpr[31] = pc + 8; BranchPending = true; BranchTarget = ((pc + 4) & 0xF000_0000u) | ((instr & 0x03FF_FFFFu) << 2); break;
+            case 0x04: if (Gpr[rs] == Gpr[rt]) { BranchPending = true; BranchTarget = (uint)(pc + 4 + (simm << 2)); } break;
+            case 0x05: if (Gpr[rs] != Gpr[rt]) { BranchPending = true; BranchTarget = (uint)(pc + 4 + (simm << 2)); } break;
+            case 0x06: if ((int)Gpr[rs] <= 0) { BranchPending = true; BranchTarget = (uint)(pc + 4 + (simm << 2)); } break;
+            case 0x07: if ((int)Gpr[rs] > 0) { BranchPending = true; BranchTarget = (uint)(pc + 4 + (simm << 2)); } break;
+            case 0x08: Gpr[rt] = (uint)((int)Gpr[rs] + simm); break; // ADDI
+            case 0x09: Gpr[rt] = (uint)((int)Gpr[rs] + simm); break; // ADDIU
+            case 0x0A: Gpr[rt] = (int)Gpr[rs] < simm ? 1u : 0u; break; // SLTI
+            case 0x0B: Gpr[rt] = Gpr[rs] < (uint)(int)simm ? 1u : 0u; break; // SLTIU
+            case 0x0C: Gpr[rt] = Gpr[rs] & uimm; break;
+            case 0x0D: Gpr[rt] = Gpr[rs] | uimm; break;
+            case 0x0E: Gpr[rt] = Gpr[rs] ^ uimm; break;
+            case 0x0F: Gpr[rt] = uimm << 16; break;
+            case 0x10: // COP0
+                if (rs == 0x00) Gpr[rt] = Cop0[rd];
+                else if (rs == 0x04) Cop0[rd] = Gpr[rt];
+                else if (rs == 0x10 && funct == 0x10) // RFE
+                    Cop0[12] = (Cop0[12] & ~0xFu) | ((Cop0[12] >> 2) & 0xFu);
+                break;
+            case 0x20: Gpr[rt] = (uint)(sbyte)Bus.Read8((uint)(Gpr[rs] + simm)); break;
+            case 0x21: Gpr[rt] = (uint)(short)Bus.Read16((uint)(Gpr[rs] + simm)); break;
+            case 0x22: // LWL
+            {
+                uint addr = (uint)(Gpr[rs] + simm);
+                int shift = (int)((addr & 3u) * 8);
+                uint mem = Bus.Read32(addr & ~3u);
+                uint mask = (1u << (24 - shift)) - 1u;
+                Gpr[rt] = (Gpr[rt] & mask) | (mem << (24 - shift));
+                break;
+            }
+            case 0x23: Gpr[rt] = Bus.Read32((uint)(Gpr[rs] + simm)); break;
+            case 0x24: Gpr[rt] = Bus.Read8((uint)(Gpr[rs] + simm)); break;
+            case 0x25: Gpr[rt] = Bus.Read16((uint)(Gpr[rs] + simm)); break;
+            case 0x26: // LWR
+            {
+                uint addr = (uint)(Gpr[rs] + simm);
+                int shift = (int)((addr & 3u) * 8);
+                uint mem = Bus.Read32(addr & ~3u);
+                uint mask = shift == 0 ? 0u : ~((1u << (32 - shift)) - 1u);
+                Gpr[rt] = (Gpr[rt] & mask) | (mem >> shift);
+                break;
+            }
+            case 0x28: if (!isCacheIsolated) Bus.Write8((uint)(Gpr[rs] + simm), (byte)Gpr[rt]); break;
+            case 0x29: if (!isCacheIsolated) Bus.Write16((uint)(Gpr[rs] + simm), (ushort)Gpr[rt]); break;
+            case 0x2A: // SWL
+                if (!isCacheIsolated)
+                {
+                    uint addr = (uint)(Gpr[rs] + simm);
+                    int shift = (int)((addr & 3u) * 8);
+                    uint mem = Bus.Read32(addr & ~3u);
+                    uint mask = shift == 24 ? 0u : ~((1u << (shift + 8)) - 1u);
+                    Bus.Write32(addr & ~3u, (mem & mask) | (Gpr[rt] >> (24 - shift)));
+                }
+                break;
+            case 0x2B: if (!isCacheIsolated) Bus.Write32((uint)(Gpr[rs] + simm), Gpr[rt]); break;
+            case 0x2E: // SWR
+                if (!isCacheIsolated)
+                {
+                    uint addr = (uint)(Gpr[rs] + simm);
+                    int shift = (int)((addr & 3u) * 8);
+                    uint mem = Bus.Read32(addr & ~3u);
+                    uint mask = shift == 0 ? 0u : (1u << shift) - 1u;
+                    Bus.Write32(addr & ~3u, (mem & mask) | (Gpr[rt] << shift));
+                }
+                break;
+        }
+    }
+
+    private void ExecuteSpecial(uint pc, int rs, int rt, int rd, int shamt, uint funct)
+    {
+        switch (funct)
+        {
+            case 0x00: Gpr[rd] = Gpr[rt] << shamt; break;
+            case 0x02: Gpr[rd] = Gpr[rt] >> shamt; break;
+            case 0x03: Gpr[rd] = (uint)((int)Gpr[rt] >> shamt); break;
+            case 0x04: Gpr[rd] = Gpr[rt] << (int)(Gpr[rs] & 31); break;
+            case 0x06: Gpr[rd] = Gpr[rt] >> (int)(Gpr[rs] & 31); break;
+            case 0x07: Gpr[rd] = (uint)((int)Gpr[rt] >> (int)(Gpr[rs] & 31)); break;
+            case 0x08: BranchPending = true; BranchTarget = Gpr[rs]; break;
+            case 0x09: { uint t = Gpr[rs]; Gpr[rd] = pc + 8; BranchPending = true; BranchTarget = t; break; }
+            case 0x0C: RaiseException(8, pc, InDelaySlot); break; // SYSCALL
+            case 0x0D: RaiseException(9, pc, InDelaySlot); break; // BREAK
+            case 0x10: Gpr[rd] = Hi; break;
+            case 0x11: Hi = Gpr[rs]; break;
+            case 0x12: Gpr[rd] = Lo; break;
+            case 0x13: Lo = Gpr[rs]; break;
+            case 0x18: { long p = (long)(int)Gpr[rs] * (int)Gpr[rt]; Lo = (uint)p; Hi = (uint)(p >> 32); break; }
+            case 0x19: { ulong p = (ulong)Gpr[rs] * Gpr[rt]; Lo = (uint)p; Hi = (uint)(p >> 32); break; }
+            case 0x1A:
+            {
+                int n = (int)Gpr[rs], d = (int)Gpr[rt];
+                if (d == 0) { Lo = (uint)(n < 0 ? 1 : -1); Hi = (uint)n; }
+                else if (n == int.MinValue && d == -1) { Lo = unchecked((uint)int.MinValue); Hi = 0; }
+                else { Lo = (uint)(n / d); Hi = (uint)(n % d); }
+                break;
+            }
+            case 0x1B:
+            {
+                uint n = Gpr[rs], d = Gpr[rt];
+                if (d == 0) { Lo = 0xFFFF_FFFFu; Hi = n; }
+                else { Lo = n / d; Hi = n % d; }
+                break;
+            }
+            case 0x20:
+            case 0x21: Gpr[rd] = Gpr[rs] + Gpr[rt]; break;
+            case 0x22:
+            case 0x23: Gpr[rd] = Gpr[rs] - Gpr[rt]; break;
+            case 0x24: Gpr[rd] = Gpr[rs] & Gpr[rt]; break;
+            case 0x25: Gpr[rd] = Gpr[rs] | Gpr[rt]; break;
+            case 0x26: Gpr[rd] = Gpr[rs] ^ Gpr[rt]; break;
+            case 0x27: Gpr[rd] = ~(Gpr[rs] | Gpr[rt]); break;
+            case 0x2A: Gpr[rd] = (int)Gpr[rs] < (int)Gpr[rt] ? 1u : 0u; break;
+            case 0x2B: Gpr[rd] = Gpr[rs] < Gpr[rt] ? 1u : 0u; break;
+        }
+    }
+}
