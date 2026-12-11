@@ -127,6 +127,171 @@ internal static unsafe class Program
         }
     }
 
+    private static void TestPackedChannels()
+    {
+        foreach (bool threaded in new[] { false, true })
+        {
+            using var gs = new Core.Video.SoftwareGsRenderer(threaded);
+            gs.Reset();
+            var gif = new Core.Video.GifController(gs);
+            // PACKED RGBA, XYZ2 repeated over multiple queue wraps.
+            const int count = 16384;
+            gif.WriteQword(Vector128.Create((2ul << 60) | (1ul << 46) | count, 0x51ul).AsUInt32());
+            for (uint i = 0; i < count; i++)
+            {
+                gif.WriteQword(Vector128.Create(0u, i & 255, 255 - (i & 255), 255u));
+                gif.WriteQword(Vector128.Create((i % 256) << 4, (i / 256) << 4, 0x1234u, 0u));
+            }
+            var frame = gs.GetFrameBufferBgra32(out _, out _, out int stride);
+            for (int i = 0; i < count; i++)
+            {
+                int pos = i / 256 * stride + i % 256 * 4;
+                AssertEq(frame[pos], (byte)(255 - i % 256), "Packed B");
+                AssertEq(frame[pos + 1], (byte)i, "Packed G");
+                AssertEq(frame[pos + 2], (byte)0, "Packed R");
+            }
+        }
+    }
+
+    private static void TestTriangleColor()
+    {
+        using var gs = new Core.Video.SoftwareGsRenderer();
+        var rng = new Random(2);
+        foreach (bool reverse in new[] { false, true })
+        {
+            gs.Reset();
+            gs.WriteInternalRegister(0, 11); // triangle, Gouraud
+            for (int i = 0; i < 12; i++)
+            {
+                int width = rng.Next(32, 260), height = rng.Next(32, 200);
+                int a = rng.Next(256), b = rng.Next(256), c = rng.Next(256);
+                void Vertex(int x, int y, int red)
+                {
+                    gs.WriteInternalRegister(1, (uint)red);
+                    gs.WriteInternalRegister(5, (uint)(x << 4 | y << 20));
+                }
+                Vertex(0, 0, a);
+                if (reverse) Vertex(0, height, c);
+                Vertex(width, 0, b);
+                if (!reverse) Vertex(0, height, c);
+                var frame = gs.GetFrameBufferBgra32(out _, out _, out int stride);
+                int area = width * height;
+                for (int y = 1; y < height; y++)
+                for (int x = 1; x < width; x++)
+                {
+                    int w0 = area - x * height - y * width;
+                    if (w0 <= 0) break;
+                    int red = (a * w0 + b * x * height + c * y * width) / area;
+                    AssertEq(frame[y * stride + x * 4 + 2], (byte)red, "Gouraud division");
+                }
+            }
+        }
+        // Changing XYOFFSET between vertices can make the span exceed 4096.
+        // At (1,1) the first weight is exactly 1 and red is 255 - 1/area.
+        gs.Reset();
+        gs.WriteInternalRegister(0, 11);
+        gs.WriteInternalRegister(1, 254);
+        gs.WriteInternalRegister(0x18, (3999ul << 4) | (3997ul << 36));
+        gs.WriteInternalRegister(5, 0);
+        gs.WriteInternalRegister(1, 255);
+        gs.WriteInternalRegister(0x18, 3997ul << 36);
+        gs.WriteInternalRegister(5, 4000ul << 4);
+        gs.WriteInternalRegister(0x18, 3999ul << 4);
+        gs.WriteInternalRegister(5, 4000ul << 20);
+        var wide = gs.GetFrameBufferBgra32(out _, out _, out int pitch);
+        AssertEq(wide[pitch + 6], (byte)254, "Gouraud division across XYOFFSET changes");
+    }
+
+    private static void TestFixedRtc()
+    {
+        var drive = new Core.Iop.IopCdvd(_ => { }) { FixedRtc = new DateTime(2024, 2, 29, 23, 45, 59) };
+        drive.Reset();
+        drive.Write8(0x16, 8);
+        foreach (byte value in new byte[] { 0, 0x59, 0x45, 0x23, 0, 0x29, 2, 0x24 })
+            AssertEq(drive.Read8(0x18), value, "Fixed RTC reply");
+    }
+
+    private static void TestGsQueue()
+    {
+        using var serial = new Core.Video.SoftwareGsRenderer();
+        using var threaded = new Core.Video.SoftwareGsRenderer(threaded: true);
+        int irqThread = 0;
+        threaded.OnGsIrq = () => irqThread = Environment.CurrentManagedThreadId;
+        foreach (var gs in new[] { serial, threaded })
+        {
+            gs.Reset();
+            gs.WritePrivilegedRegister(0x12001010, 0);
+            gs.WriteInternalRegister(0, 6);
+            for (int i = 0; i < 14567; i++)
+            {
+                ulong x = (uint)(i % 300);
+                ulong y = (uint)(i / 300);
+                gs.WriteInternalRegister(1, (uint)(i * 331) | 0x80000000u);
+                gs.WriteInternalRegister(5, (x << 4) | (y << 20));
+                gs.WriteInternalRegister(5, ((x + 1) << 4) | ((y + 1) << 20));
+                if (i % 2153 == 0) gs.OnVBlank();
+            }
+            gs.WriteInternalRegister(0x61, 0);
+            AssertEq(gs.FinishCount, 1L, "Immediate FINISH");
+        }
+        AssertEq(irqThread, Environment.CurrentManagedThreadId, "GS IRQ on producer");
+        var expected = serial.GetFrameBufferBgra32(out _, out _, out _);
+        Assert(threaded.GetFrameBufferBgra32(out _, out _, out _).SequenceEqual(expected), "Scanout drains partial batch");
+        Assert(threaded.Vram.SequenceEqual(serial.Vram), "Ring wrap and ordering");
+        AssertEq(threaded.PrimitivesDrawn, 14567L, "Queued primitive count");
+        Upload(threaded, 0, 0, 0, 1, 0xBEEF);
+        threaded.Reset();
+        Assert(!threaded.Vram.ContainsAnyExcept((byte)0), "Reset ordered after transfers");
+        Upload(threaded, 0, 0, 0, 1, 0xBEEF);
+        threaded.Dispose();
+        AssertEq(threaded.Vram[0], (byte)0xEF, "Shutdown drains transfers");
+    }
+
+    private static void TestGsDepthBlocks()
+    {
+        using var blocks = new Core.Video.SoftwareGsRenderer();
+        using var scalar = new Core.Video.SoftwareGsRenderer();
+        foreach (var (format, page) in new[] { (2, 8), (10, 8), (10, 0), (2, 511) })
+        {
+            foreach (var gs in new[] { blocks, scalar })
+            {
+                gs.Reset();
+                new Random(23).NextBytes(gs.Vram);
+                gs.WriteInternalRegister(0x4C, (0xFF010203ul << 32) | (2ul << 16));
+                gs.WriteInternalRegister(0x4E, (uint)(page | (format << 24)));
+                gs.WriteInternalRegister(0x47, gs == scalar ? 0x30003ul : 0x30000ul);
+                gs.WriteInternalRegister(0, 6);
+                gs.WriteInternalRegister(1, 0x8055AA11);
+                gs.WriteInternalRegister(5, (16ul << 4) | (8ul << 20));
+                gs.WriteInternalRegister(5, (128ul << 4) | (88ul << 20) | (0xCAFEul << 32));
+            }
+            Assert(blocks.Vram.SequenceEqual(scalar.Vram), $"Depth clear {format} page {page}");
+        }
+    }
+
+    private static void TestGsBlend()
+    {
+        using var gs = new Core.Video.SoftwareGsRenderer();
+        gs.Reset();
+        var random = new Random(981);
+        gs.WriteInternalRegister(0, 6 | 64);
+        for (int alpha = 0; alpha < 256; alpha++)
+        for (int i = 0; i < 32; i++)
+        {
+            uint src = (uint)random.Next(1 << 24) | ((uint)alpha << 24);
+            uint dst = (uint)random.Next(1 << 24);
+            BinaryPrimitives.WriteUInt32LittleEndian(gs.Vram, dst);
+            gs.WriteInternalRegister(1, src);
+            gs.WriteInternalRegister(5, 0);
+            gs.WriteInternalRegister(5, 0x100010);
+            for (int lane = 0; lane < 3; lane++)
+            {
+                int a = (byte)(src >> (8 * lane)), b = (byte)(dst >> (8 * lane));
+                AssertEq(gs.Vram[lane], (byte)Math.Clamp(b + (((a - b) * alpha) >> 7), 0, 255), "Source alpha");
+            }
+        }
+    }
+
     private static void TestGsBlockFill()
     {
         using var blocks = new Core.Video.SoftwareGsRenderer();
@@ -396,6 +561,12 @@ internal static unsafe class Program
         Run("GS 16-bit FRAME, Z24 and RGB_ONLY", TestGsSurfaceFormats);
         Run("GS attribute selection with PRMODECONT", TestGsPrimMode);
         Run("GS translucent triangle strip owns shared edge once", TestGsSharedEdge);
+        Run("GIF packed green and blue lanes in both GS modes", TestPackedChannels);
+        Run("GS incremental edges and exact color division", TestTriangleColor);
+        Run("CDVD fixed RTC and BCD output", TestFixedRtc);
+        Run("GS threaded command ordering, IRQ, reset and shutdown", TestGsQueue);
+        Run("GS depth blocks and alias fallback", TestGsDepthBlocks);
+        Run("GS source alpha matches channel arithmetic", TestGsBlend);
         Run("GS aligned block fills match individual pixels", TestGsBlockFill);
         Run("GS physical page, block and column addresses", TestGsLayout);
         Run("GS RGB24 stream and high indexed lanes", TestGsPackedTransfer);

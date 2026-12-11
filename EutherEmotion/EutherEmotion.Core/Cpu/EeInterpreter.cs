@@ -49,20 +49,11 @@ public sealed unsafe class EeInterpreter
 
     public int RunBlock(int maxInstructions)
     {
-        int executed = 0;
-        if (maxInstructions >= 32 && State.Halted == 0 && TraceHook == null)
-        {
-            // Run up to the first taken branch, including any initial delay slot.
-            // At a pending branch a whole idle iteration returns to the same state.
-            do
-            {
-                Step();
-                executed++;
-            } while (executed < 16 && State.BranchPending == 0 && State.Halted == 0);
+        if (maxInstructions >= 32 && State.Halted == 0 && TraceHook == null &&
+            TryRunIdleLoop(maxInstructions))
+            return maxInstructions;
 
-            if (State.BranchPending != 0 && State.Halted == 0 && TraceHook == null)
-                executed += BatchIdleLoop(maxInstructions - executed);
-        }
+        int executed = 0;
         while (executed < maxInstructions && State.Halted == 0)
         {
             Step();
@@ -71,31 +62,39 @@ public sealed unsafe class EeInterpreter
         return executed;
     }
 
-    private int BatchIdleLoop(int budget)
+    private bool TryRunIdleLoop(int budget)
     {
-        uint delay = State.Pc;
+        // The last branch target is a hint only. Revalidate the entire loop on
+        // every slice, including the delay slot, to observe DMA and code edits.
         uint target = State.BranchTarget;
-        uint distance = delay - target;
-        if (distance is < 4 or > 60 || ((delay | target) & 3) != 0 ||
-            (target >> EeMemory.PageShift) != (delay >> EeMemory.PageShift))
-            return 0;
+        uint position = State.Pc - target;
+        if (position > 60 || ((State.Pc | target) & 3) != 0) return false;
+        byte* page = Bus.Memory.ReadPages[target >> EeMemory.PageShift];
+        if (page == null) return false;
 
-        // Only inspect ordinary mapped memory, never read ahead into MMIO.
-        // Match NOP* / BEQ zero,zero,target / NOP each slice, without caching.
-        byte* page = Bus.Memory.ReadPages[delay >> EeMemory.PageShift];
-        if (page == null) return 0;
-        uint* code = (uint*)(page + (target & EeMemory.PageMask));
-        int branch = (int)(distance >> 2) - 1;
-        if (code[branch] != (0x10000000u | (ushort)(-branch - 1)) || code[branch + 1] != 0)
-            return 0;
-        for (int i = 0; i < branch; i++)
-            if (code[i] != 0) return 0;
+        int offset = (int)(target & EeMemory.PageMask);
+        int limit = Math.Min(16, (EeMemory.PageSize - offset) / 4);
+        uint* code = (uint*)(page + offset);
+        int branch = 0;
+        while (branch < limit && code[branch] == 0) branch++;
+        if (branch + 1 >= limit || code[branch] != (0x10000000u | (ushort)(-branch - 1)) ||
+            code[branch + 1] != 0) return false;
 
-        int period = branch + 2;
-        int skipped = budget - budget % period;
-        State.InstructionsExecuted += (uint)skipped;
-        State.Cop0[Cop0Reg.Count] += (uint)skipped;
-        return skipped;
+        int index = (int)(position >> 2);
+        int delay = branch + 1;
+        if (index > delay || (index == delay) != (State.BranchPending != 0)) return false;
+
+        // A slice may end anywhere in NOP* / BEQ zero,zero,target / NOP.
+        // Match Step even when the next instruction is the delay slot.
+        int next = (int)((position / 4 + (uint)budget) % (uint)(delay + 1));
+        State.Pc = target + (uint)(next * 4);
+        State.NextPc = State.Pc + 4;
+        State.BranchPending = (byte)(next == delay ? 1 : 0);
+        State.InDelaySlot = 0;
+        State.Gpr[0] = State.Gpr[1] = State.Gpr[2] = State.Gpr[3] = 0;
+        State.InstructionsExecuted += (uint)budget;
+        State.Cop0[Cop0Reg.Count] += (uint)budget;
+        return true;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

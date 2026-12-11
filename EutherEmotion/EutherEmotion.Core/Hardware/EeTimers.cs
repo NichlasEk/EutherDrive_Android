@@ -50,7 +50,7 @@ public sealed class EeTimers
             };
 
             ch.SubCycles += eeCycles;
-            long ticks = ch.SubCycles / divider;
+            long ticks = divider == 2 ? ch.SubCycles / 2 : ch.SubCycles / divider;
             if (ticks <= 0) continue;
             ch.SubCycles -= ticks * divider;
 

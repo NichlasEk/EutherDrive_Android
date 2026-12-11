@@ -94,13 +94,26 @@ public sealed class SoftwareGsRenderer : IGsRenderer
     private int _pendingBits;
     private readonly uint[] _zFormat = [0x30, 0x30];
 
-    public long PrimitivesDrawn { get; private set; }
+    private GsCommandQueue? _queue;
+    private long _primitivesDrawn;
+
+    public SoftwareGsRenderer() { }
+
+    public SoftwareGsRenderer(bool threaded)
+    {
+        if (threaded) _queue = new GsCommandQueue(ApplyRegister);
+    }
+
+    public void Flush() => _queue?.Flush();
+
+    public long PrimitivesDrawn { get { Flush(); return _primitivesDrawn; } }
     public long SignalCount { get; private set; }
     public long FinishCount { get; private set; }
-    public Span<byte> Vram => _vram;
+    public Span<byte> Vram { get { Flush(); return _vram; } }
 
     public void Reset()
     {
+        Flush();
         Array.Clear(_vram);
         Array.Clear(_frameBuffer);
         Pmode = 0;
@@ -138,13 +151,14 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         _scay1[0] = _scay1[1] = 447;
         _vCount = 0;
         _trxActive = false;
-        PrimitivesDrawn = 0;
+        _primitivesDrawn = 0;
         SignalCount = 0;
         FinishCount = 0;
     }
 
     public void OnVBlank()
     {
+        _queue?.Publish();
         // Set VSINT (bit 3) and toggle FIELD (bit 13) so sceGsSyncV() sees VSync & alternating fields!
         Csr = (Csr | (1ul << 3)) ^ (1ul << 13);
         if ((Imr & (1ul << 11)) == 0)
@@ -201,6 +215,16 @@ public sealed class SoftwareGsRenderer : IGsRenderer
     }
 
     public void WriteInternalRegister(byte reg, ulong value)
+    {
+        // SIGNAL, FINISH and LABEL affect EE-visible registers and IRQs
+        // synchronously. All VRAM accesses stay ordered on the GS worker.
+        if (_queue != null && reg is not (0x60 or 0x61 or 0x62))
+            _queue.Add(reg, value);
+        else
+            ApplyRegister(reg, value);
+    }
+
+    private void ApplyRegister(byte reg, ulong value)
     {
         switch (reg)
         {
@@ -507,7 +531,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
             case 0: // Point
                 PlotPixel(ctx, v.X, v.Y, v.R, v.G, v.B, v.A);
                 _vCount = 0;
-                PrimitivesDrawn++;
+                _primitivesDrawn++;
                 break;
 
             case 1: // Line
@@ -515,7 +539,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
                 if (_vCount >= 2)
                 {
                     DrawLine(ctx, _vQueue[0], _vQueue[1]);
-                    PrimitivesDrawn++;
+                    _primitivesDrawn++;
                     if (primType == 1) _vCount = 0;
                     else { _vQueue[0] = _vQueue[1]; _vCount = 1; }
                 }
@@ -527,7 +551,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
                 if (_vCount >= 3)
                 {
                     DrawTriangle(ctx, _vQueue[0], _vQueue[1], _vQueue[2]);
-                    PrimitivesDrawn++;
+                    _primitivesDrawn++;
                     if (primType == 3) _vCount = 0;
                     else if (primType == 4) { _vQueue[0] = _vQueue[1]; _vQueue[1] = _vQueue[2]; _vCount = 2; }
                     else { _vQueue[1] = _vQueue[2]; _vCount = 2; }
@@ -539,7 +563,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
                 {
                     DrawSprite(ctx, _vQueue[0], _vQueue[1]);
                     _vCount = 0;
-                    PrimitivesDrawn++;
+                    _primitivesDrawn++;
                 }
                 break;
         }
@@ -558,15 +582,20 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         bool textured = (EffectivePrim & (1u << 4)) != 0;
         bool alphaBlend = (EffectivePrim & (1u << 6)) != 0;
 
-        // A PSMCT32 block contains exactly 8x8 pixels. Full blocks can be
-        // filled in physical order if no fragment test or depth write is needed.
+        if (x1 <= x0 || y1 <= y0) return;
         ulong test = _testReg[ctx];
-        bool plainDepth = (test & 0x10000) == 0 || ((test & 0x70000) == 0x30000 && _zbufMask[ctx]);
         if (!textured && !alphaBlend && _fbPsm[ctx] == 0 && (test & 0x4001) == 0 &&
-            plainDepth && ((x0 | y0 | x1 | y1) & 7) == 0 && BitConverter.IsLittleEndian)
+            ((x0 | y0 | x1 | y1) & 7) == 0 && BitConverter.IsLittleEndian)
         {
-            FillBlocks(baseAddr, width, x0, y0, x1, y1, rgba, _fbMask[ctx]);
-            return;
+            bool depthEnabled = (test & 0x10000) != 0;
+            if (!depthEnabled || (test & 0x70000) == 0x30000) // disabled or ALWAYS
+            {
+                if (!depthEnabled || _zbufMask[ctx] || TryClearDepth(ctx, width, x0, y0, x1, y1, v1.Z))
+                {
+                    FillBlocks(baseAddr, width, x0, y0, x1, y1, rgba, _fbMask[ctx]);
+                    return;
+                }
+            }
         }
 
         int spanX = Math.Max(1, x1 - x0);
@@ -588,6 +617,29 @@ public sealed class SoftwareGsRenderer : IGsRenderer
                 CommitPixel(ctx, baseAddr, width, x, y, v1.Z, srcRgba, alphaBlend);
             }
         }
+    }
+
+    private bool TryClearDepth(int ctx, int width, int x0, int y0, int x1, int y1, uint z)
+    {
+        uint format = _zFormat[ctx];
+        if (format is not (0x32 or 0x3A) || ((x0 | x1) & 15) != 0) return false;
+
+        // Z16 and Z16S blocks are 16x8. Reorder depth before color only when
+        // their page ranges cannot alias, including across the VRAM boundary.
+        uint fb = _fbBase[ctx], zb = _zbufBase[ctx];
+        uint pagesWide = (uint)width >> 6;
+        uint columns = (uint)(x1 + 63) >> 6;
+        uint fbEnd = fb + (((uint)(y1 - 1) >> 5) * pagesWide + columns) * 8192;
+        uint zbEnd = zb + (((uint)(y1 - 1) >> 6) * pagesWide + columns) * 8192;
+        if (fbEnd > VramSize || zbEnd > VramSize || (fb < zbEnd && zb < fbEnd)) return false;
+
+        for (int y = y0; y < y1; y += 8)
+        for (int x = x0; x < x1; x += 16)
+        {
+            int offset = (int)GsLayout.Address(zb, width, x, y, format);
+            MemoryMarshal.Cast<byte, ushort>(_vram.AsSpan(offset, 256)).Fill((ushort)z);
+        }
+        return true;
     }
 
     private void FillBlocks(uint start, int stride, int x0, int y0, int x1, int y1, uint color, uint mask)
@@ -685,6 +737,22 @@ public sealed class SoftwareGsRenderer : IGsRenderer
     private void CommitPixel(int ctx, uint baseAddr, int width, int x, int y, uint z, uint srcRgba, bool alphaBlend)
     {
         ulong test = _testReg[ctx];
+        // AREF=0, GREATER, KEEP. Reject transparent texels before touching Z.
+        // For 16-bit depth use the same swizzled address for test and update.
+        if (test is 0x3000D or 0x5000D && _zFormat[ctx] is 0x32 or 0x3A && _fbPsm[ctx] == 0)
+        {
+            if (srcRgba < 0x01000000) return;
+            if (test == 0x5000D || !_zbufMask[ctx])
+            {
+                int offset = (int)GsLayout.Address(_zbufBase[ctx], width, x, y, _zFormat[ctx]);
+                var depth = _vram.AsSpan(offset, 2);
+                if (test == 0x5000D && (ushort)z < BinaryPrimitives.ReadUInt16LittleEndian(depth)) return;
+                if (!_zbufMask[ctx]) BinaryPrimitives.WriteUInt16LittleEndian(depth, (ushort)z);
+            }
+            CommitColor32(ctx, baseAddr, width, x, y, srcRgba, alphaBlend, _fbMask[ctx]);
+            return;
+        }
+
         bool writeFb = true;
         bool writeZb = (test & (1ul << 16)) != 0 && !_zbufMask[ctx];
         uint zFormat = _zFormat[ctx];
@@ -736,12 +804,28 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         if (writeZb)
             WriteSurface(_zbufBase[ctx], width, x, y, zFormat, z);
 
-        if (writeFb)
+        if (!writeFb) return;
+        if (_fbPsm[ctx] == 0)
         {
-            if (alphaBlend)
-                srcRgba = BlendAlpha(ctx, ReadFrame(ctx, baseAddr, width, x, y), srcRgba);
-            WriteFramePixel32(ctx, baseAddr, width, x, y, srcRgba, rgbOnly);
+            CommitColor32(ctx, baseAddr, width, x, y, srcRgba, alphaBlend,
+                _fbMask[ctx] | (rgbOnly ? 0xFF000000u : 0));
+            return;
         }
+
+        if (alphaBlend)
+            srcRgba = BlendAlpha(ctx, ReadFrame(ctx, baseAddr, width, x, y), srcRgba);
+        WriteFramePixel32(ctx, baseAddr, width, x, y, srcRgba, rgbOnly);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void CommitColor32(int ctx, uint baseAddr, int width, int x, int y, uint src, bool blend, uint mask)
+    {
+        // Blending and FBMSK share the same destination pixel.
+        int address = (int)GsLayout.Address(baseAddr, width, x, y);
+        var pixel = _vram.AsSpan(address, 4);
+        uint dst = BinaryPrimitives.ReadUInt32LittleEndian(pixel);
+        if (blend) src = BlendAlpha(ctx, dst, src);
+        BinaryPrimitives.WriteUInt32LittleEndian(pixel, (dst & mask) | (src & ~mask));
     }
 
     private uint ReadVramPixel32(uint baseAddr, int stridePixels, int x, int y, uint format = 0x00)
@@ -769,6 +853,17 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         int dg = (int)((dst >> 8) & 0xFFu);
         int db = (int)((dst >> 16) & 0xFFu);
         int da = (int)((dst >> 24) & 0xFFu);
+
+        // Common (Cs - Cd) * As + Cd. With As in [0,128] the result
+        // stays in range. Compute red and blue in parallel without carries.
+        if ((byte)alphaReg == 0x44 && sa <= 128)
+        {
+            if (sa == 128) return src;
+            const uint redBlueMask = 0x00FF00FF;
+            uint packed = ((src & redBlueMask) * (uint)sa + (dst & redBlueMask) * (uint)(128 - sa)) >> 7;
+            int green = (sg * sa + dg * (128 - sa)) >> 7;
+            return (src & 0xFF000000) | (packed & redBlueMask) | (uint)(green << 8);
+        }
 
         int cVal = cSel switch
         {
@@ -818,6 +913,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         int minY = Math.Max(Math.Min(v0.Y, Math.Min(v1.Y, v2.Y)), _scay0[ctx]);
         int maxY = Math.Min(Math.Max(v0.Y, Math.Max(v1.Y, v2.Y)), _scay1[ctx]);
 
+        if (minX > maxX || minY > maxY) return;
         long area = Edge(v0.X, v0.Y, v1.X, v1.Y, v2.X, v2.Y);
         if (area == 0) return;
 
@@ -828,9 +924,9 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         // unbiased so translucent strips do not blend twice on the diagonal.
         static bool TopLeft(Vertex a, Vertex b, bool reverse) =>
             (a.Y == b.Y ? b.X < a.X : b.Y > a.Y) != reverse;
-        long min0 = TopLeft(v1, v2, flip) ? 0 : 1;
-        long min1 = TopLeft(v2, v0, flip) ? 0 : 1;
-        long min2 = TopLeft(v0, v1, flip) ? 0 : 1;
+        int min0 = TopLeft(v1, v2, flip) ? 0 : 1;
+        int min1 = TopLeft(v2, v0, flip) ? 0 : 1;
+        int min2 = TopLeft(v0, v1, flip) ? 0 : 1;
 
         uint baseAddr = _fbBase[ctx];
         int width = _fbWidth[ctx];
@@ -841,24 +937,44 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         uint color = PackRgba(v2.R, v2.G, v2.B, v2.A);
         bool flatColor = color == PackRgba(v0.R, v0.G, v0.B, v0.A) && color == PackRgba(v1.R, v1.G, v1.B, v1.A);
         bool flatDepth = v0.Z == v1.Z && v0.Z == v2.Z;
-        for (int y = minY; y <= maxY; y++)
+        // For 8-bit components n <= 255 * area. Using ceil(2^56 / area)
+        // gives floor(n / area) exactly: 255 * area^2 < 2^56 for 12-bit
+        // vertex spans. The product including rounding fits in a ulong.
+        ulong reciprocal = flatColor ? 0 : ((1ul << 56) + (ulong)area - 1) / (ulong)area;
+        // Edge functions are affine. Step across each row by addition.
+        // Screen coordinates are 12-bit after subtracting XYOFFSET, so the
+        // edge values fit in signed 32 bits. Products below still need 64.
+        int sign = flip ? -1 : 1;
+        int dx0 = sign * (v2.Y - v1.Y), dx1 = sign * (v0.Y - v2.Y), dx2 = -dx0 - dx1;
+        int dy0 = sign * (v1.X - v2.X), dy1 = sign * (v2.X - v0.X);
+        int row0 = sign * (int)Edge(v1.X, v1.Y, v2.X, v2.Y, minX, minY);
+        int row1 = sign * (int)Edge(v2.X, v2.Y, v0.X, v0.Y, minX, minY);
+        for (int y = minY; y <= maxY; y++, row0 += dy0, row1 += dy1)
         {
-            for (int x = minX; x <= maxX; x++)
+            int e0 = row0, e1 = row1, e2 = (int)area - e0 - e1;
+            for (int x = minX; x <= maxX; x++, e0 += dx0, e1 += dx1, e2 += dx2)
             {
-                long w0 = Edge(v1.X, v1.Y, v2.X, v2.Y, x, y);
-                long w1 = Edge(v2.X, v2.Y, v0.X, v0.Y, x, y);
-                long w2 = Edge(v0.X, v0.Y, v1.X, v1.Y, x, y);
-                if (flip) { w0 = -w0; w1 = -w1; w2 = -w2; }
-                if (w0 < min0 || w1 < min1 || w2 < min2) continue;
-
+                if (((e0 - min0) | (e1 - min1) | (e2 - min2)) < 0) continue;
+                long w0 = e0, w1 = e1, w2 = e2;
                 uint srcRgba = color;
                 byte r = v2.R, g = v2.G, b = v2.B, a = v2.A;
                 if (!flatColor)
                 {
-                    r = (byte)((w0 * v0.R + w1 * v1.R + w2 * v2.R) / area);
-                    g = (byte)((w0 * v0.G + w1 * v1.G + w2 * v2.G) / area);
-                    b = (byte)((w0 * v0.B + w1 * v1.B + w2 * v2.B) / area);
-                    a = (byte)((w0 * v0.A + w1 * v1.A + w2 * v2.A) / area);
+                    // XYOFFSET may change between vertices, increasing the span.
+                    if (area > (1 << 24))
+                    {
+                        r = (byte)((w0 * v0.R + w1 * v1.R + w2 * v2.R) / area);
+                        g = (byte)((w0 * v0.G + w1 * v1.G + w2 * v2.G) / area);
+                        b = (byte)((w0 * v0.B + w1 * v1.B + w2 * v2.B) / area);
+                        a = (byte)((w0 * v0.A + w1 * v1.A + w2 * v2.A) / area);
+                    }
+                    else
+                    {
+                        r = (byte)((ulong)(w0 * v0.R + w1 * v1.R + w2 * v2.R) * reciprocal >> 56);
+                        g = (byte)((ulong)(w0 * v0.G + w1 * v1.G + w2 * v2.G) * reciprocal >> 56);
+                        b = (byte)((ulong)(w0 * v0.B + w1 * v1.B + w2 * v2.B) * reciprocal >> 56);
+                        a = (byte)((ulong)(w0 * v0.A + w1 * v1.A + w2 * v2.A) * reciprocal >> 56);
+                    }
                     srcRgba = PackRgba(r, g, b, a);
                 }
 
@@ -1030,6 +1146,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
 
     public string GetDebugSummary()
     {
+        Flush();
         int fbNonZero = 0, texNonZero = 0;
         for (int i = 0; i < _vram.Length; i += 4)
         {
@@ -1044,6 +1161,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
 
     public ReadOnlySpan<byte> GetFrameBufferBgra32(out int width, out int height, out int stride)
     {
+        Flush();
         width = DefaultWidth;
         height = DefaultHeight;
         stride = DefaultWidth * 4;
@@ -1094,6 +1212,23 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         uint dispPsm = (uint)((dispFb >> 15) & 0x1Fu);
         bool is16Bit = dispPsm is 0x02 or 0x0A;
 
+        // Scanout typically uses 640-wide 32-bit pages with no X scaling.
+        if (!is16Bit && srcWidth == width && BitConverter.IsLittleEndian)
+        {
+            var pixels = MemoryMarshal.Cast<byte, uint>(_frameBuffer);
+            var vram = MemoryMarshal.Cast<byte, uint>(_vram);
+            for (int y = 0; y < height; y++)
+            {
+                int sy = dby + (y * srcHeight) / height;
+                for (int x = 0; x < width; x++)
+                {
+                    uint rgba = vram[(int)(GsLayout.Address(baseAddr, fbw, dbx + x, sy) >> 2)];
+                    pixels[y * width + x] = 0xFF000000 | ((rgba & 255) << 16) | (rgba & 0xFF00) | ((rgba >> 16) & 255);
+                }
+            }
+            return _frameBuffer;
+        }
+
         for (int y = 0; y < height; y++)
         {
             int dstRow = y * stride;
@@ -1124,5 +1259,10 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         return _frameBuffer;
     }
 
-    public void Dispose() { }
+    public void Dispose()
+    {
+        var queue = _queue;
+        _queue = null;
+        queue?.Dispose();
+    }
 }

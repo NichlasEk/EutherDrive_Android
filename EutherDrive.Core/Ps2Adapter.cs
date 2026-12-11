@@ -1,4 +1,5 @@
 using EutherEmotion.Core;
+using EutherEmotion.Core.Video;
 
 namespace EutherDrive.Core;
 
@@ -8,7 +9,8 @@ namespace EutherDrive.Core;
 /// </summary>
 public sealed class Ps2Adapter : IEmulatorCore, IDisposable
 {
-    private readonly Ps2System _system = new() { UseJit = false };
+    private readonly Ps2System _system = new(new SoftwareGsRenderer(threaded: true)) { UseJit = false };
+    private readonly object _frameLock = new();
     private string? _loadedPath;
     private bool _disposed;
 
@@ -56,6 +58,11 @@ public sealed class Ps2Adapter : IEmulatorCore, IDisposable
     }
 
     public void LoadRom(string path)
+    {
+        lock (_frameLock) LoadImage(path);
+    }
+
+    private void LoadImage(string path)
     {
         if (string.IsNullOrWhiteSpace(path) || !File.Exists(path))
             throw new FileNotFoundException("PS2 image not found.", path);
@@ -113,20 +120,24 @@ public sealed class Ps2Adapter : IEmulatorCore, IDisposable
 
     public void Reset()
     {
-        if (_loadedPath != null && File.Exists(_loadedPath))
-            LoadRom(_loadedPath);
-        else
-            _system.Reset();
+        lock (_frameLock)
+        {
+            if (_loadedPath != null && File.Exists(_loadedPath))
+                LoadImage(_loadedPath);
+            else
+                _system.Reset();
+        }
     }
 
     public void RunFrame()
     {
-        _system.RunFrame();
+        lock (_frameLock) _system.RunFrame();
     }
 
     public ReadOnlySpan<byte> GetFrameBuffer(out int width, out int height, out int stride)
     {
-        return _system.Gs.GetFrameBufferBgra32(out width, out height, out stride);
+        lock (_frameLock)
+            return _system.Gs.GetFrameBufferBgra32(out width, out height, out stride);
     }
 
     public ReadOnlySpan<short> GetAudioBuffer(out int sampleRate, out int channels)
@@ -168,8 +179,11 @@ public sealed class Ps2Adapter : IEmulatorCore, IDisposable
 
     public void Dispose()
     {
-        if (_disposed) return;
-        _disposed = true;
-        _system.Dispose();
+        lock (_frameLock)
+        {
+            if (_disposed) return;
+            _disposed = true;
+            _system.Dispose();
+        }
     }
 }

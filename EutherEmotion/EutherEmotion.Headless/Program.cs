@@ -1,6 +1,7 @@
 using System.Diagnostics;
 using EutherEmotion.Core;
 using EutherEmotion.Core.Cpu;
+using EutherEmotion.Core.Video;
 
 namespace EutherEmotion.Headless;
 
@@ -23,6 +24,8 @@ internal static class Program
         bool trace = false;
         bool logMmio = false;
         bool noJit = false;
+        bool threadedGs = false;
+        DateTime? fixedRtc = null;
         bool bench = false;
         bool hotspots = false;
         var pad = new Queue<(long Step, string Button)>();
@@ -72,6 +75,19 @@ internal static class Program
                 case "--mmio":
                     logMmio = true;
                     break;
+                case "--fixed-rtc":
+                    if (++i >= args.Length || !DateTime.TryParseExact(args[i], "yyyy-MM-ddTHH:mm:ss",
+                        System.Globalization.CultureInfo.InvariantCulture, System.Globalization.DateTimeStyles.None,
+                        out var clock) || clock.Year is < 2000 or > 2099)
+                    {
+                        Console.Error.WriteLine("Expected --fixed-rtc YYYY-MM-DDTHH:mm:ss (2000-2099).");
+                        return 1;
+                    }
+                    fixedRtc = clock;
+                    break;
+                case "--threaded-gs":
+                    threadedGs = true;
+                    break;
                 case "--no-jit":
                     noJit = true;
                     break;
@@ -90,7 +106,9 @@ internal static class Program
             return 0;
         }
 
-        using var ps2 = new Ps2System();
+        var renderer = new SoftwareGsRenderer(threadedGs);
+        using var ps2 = new Ps2System(renderer);
+        ps2.IopBus.Cdvd.FixedRtc = fixedRtc;
         ps2.UseJit = !noJit;
         ps2.OnConsoleOutput = msg => Console.Write(msg);
         ps2.OnIopConsoleOutput = msg => Console.Write(msg);
@@ -191,6 +209,7 @@ internal static class Program
                 iopSamples![ip] = iopSamples.GetValueOrDefault(ip) + 1;
             }
         }
+        renderer.Flush();
         sw.Stop();
 
         double mips = sw.Elapsed.TotalSeconds > 0 ? (executed / sw.Elapsed.TotalSeconds) / 1_000_000.0 : 0;
@@ -300,6 +319,8 @@ internal static class Program
         Console.WriteLine("  --elf <path>   [--steps N] [--trace]");
         Console.WriteLine("  --bios <path>  [--steps N] [--trace]");
         Console.WriteLine("  --iso <path> [--bios <path>] [--no-jit] [--hotspots] [--dump-ppm <path>]");
+        Console.WriteLine("  --fixed-rtc YYYY-MM-DDTHH:mm:ss  Freeze CDVD clock reads for repeatable runs.");
+        Console.WriteLine("  --threaded-gs  Experimental software rendering on a dedicated thread.");
         Console.WriteLine("  --capture STEP PATH  Save a PPM at a given instruction count, repeat in order.");
         Console.WriteLine("  --pad STEP BUTTON  Replace pad state after STEP instructions, repeat in order.");
         Console.WriteLine("                     up, down, left, right, cross, circle, start, release");

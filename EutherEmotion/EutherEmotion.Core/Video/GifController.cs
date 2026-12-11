@@ -89,10 +89,12 @@ public sealed class GifController
             case 0: // PACKED (exact 128-bit PS2 GIF PACKED unpacking!)
             {
                 byte reg = (byte)((_regs >> (_regIndex * 4)) & 0xFul);
-                uint w0 = q.GetElement(0);
-                uint w1 = q.GetElement(1);
-                uint w2 = q.GetElement(2);
-                uint w3 = q.GetElement(3);
+                // Decode every lane from the same two halves as XYZF and A+D.
+                // Keep lane 1 (high word of lo) distinct from lane 2 (low word of hi).
+                uint w0 = (uint)lo;
+                uint w1 = (uint)(lo >> 32);
+                uint w2 = (uint)hi;
+                uint w3 = (uint)(hi >> 32);
 
                 switch (reg)
                 {

@@ -45,24 +45,23 @@ public sealed class IopCpu
 
     public void RunBlock(int instructions)
     {
-        // The IOP kernel idles in J self / NOP. Check RAM again each slice
-        // and execute the first pair normally to sample interrupts and update
-        // Cause, the branch target and the zero register.
-        if (instructions >= 8 && !BranchPending && (Pc & 3) == 0 && !Bus.IsInterruptPending &&
-            (Cop0[12] & Cop0[13] & 0xFF00u) == 0 &&
-            (Pc & 0x1FFFFFFFu) <= Memory.EeMemory.IopRamSize - 8 &&
-            Bus.Read32(Pc) == (0x08000000u | ((Pc >> 2) & 0x03FFFFFFu)) &&
-            Bus.Read32(Pc + 4) == 0)
+        // A self jump with a NOP delay slot alternates between two PCs.
+        // Recheck both words in RAM and sample IP2 before skipping the slice.
+        uint start = BranchPending ? BranchTarget : Pc;
+        if (instructions >= 8 && (start & 3) == 0 && (!BranchPending || Pc == start + 4) &&
+            (start & 0x1FFFFFFFu) <= Memory.EeMemory.IopRamSize - 8 &&
+            !Bus.IsInterruptPending && (Cop0[12] & Cop0[13] & 0xFF00u) == 0 &&
+            Bus.Read32(start) == (0x08000000u | ((start >> 2) & 0x03FFFFFFu)) &&
+            Bus.Read32(start + 4) == 0)
         {
-            uint start = Pc;
-            Step();
-            Step();
-            instructions -= 2;
-            if (Pc == start && !BranchPending)
-            {
-                InstructionsExecuted += (uint)(instructions & ~1);
-                instructions &= 1;
-            }
+            Cop0[13] &= ~(1u << 10);
+            BranchTarget = start;
+            BranchPending ^= (instructions & 1) != 0;
+            Pc = BranchPending ? start + 4 : start;
+            InDelaySlot = false;
+            Gpr[0] = 0;
+            InstructionsExecuted += (uint)instructions;
+            return;
         }
         for (int i = 0; i < instructions; i++)
             Step();

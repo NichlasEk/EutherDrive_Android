@@ -23,6 +23,7 @@ public sealed class IopCdvd
     private uint _readSectorsLeft;
     private int _readSectorSize = 2048;
 
+    public DateTime? FixedRtc { get; set; }
     public Iso9660Disc? Disc { get; set; }
     public Action<string>? Log { get; set; }
     public Action? OnReadReady { get; set; }
@@ -162,7 +163,7 @@ public sealed class IopCdvd
 
             case 0x08: // ReadRTC
             {
-                var now = DateTime.Now;
+                var now = FixedRtc ?? DateTime.Now;
                 _sResult.Enqueue(0x00); // status OK
                 _sResult.Enqueue(ToBcd(now.Second));
                 _sResult.Enqueue(ToBcd(now.Minute));

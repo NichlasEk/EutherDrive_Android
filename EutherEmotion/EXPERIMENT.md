@@ -296,3 +296,75 @@ från 151 till 255. Båda bilderna visade 240 poäng. Detta testar den
 skriptade PS2-kontrollen. Fysisk handkontroll, ljudkvalitet och en hel
 bana återstår. En ren export av committen byggde med 0 varningar och
 0 fel och klarade alla 38 tester.
+
+## 2026-12-11 – CPU-vänteloopar och parallell mjukvarurendering
+
+Jag körde Gradius V med samma BIOS och knappsekvens som i det förlängda
+bantestet fram till och med släppet vid 11,14 miljarder instruktioner.
+Använd `--no-jit --steps 12000000000` och `--capture` vid 3, 5, 7, 8, 9,
+10, 11 och 12 miljarder. Slutproven använde också
+`--fixed-rtc 2026-12-11T22:33:40` för att ge samma svar på CDVD ReadRTC.
+Värden var Linux x64 med Xeon E5-2697 v3 och .NET 8.
+
+| Körning | Sekunder | Miljoner EE-instruktioner/s |
+|---|---:|---:|
+| cefabd24 med perf | 177,65 | 67,55 |
+| Ny kärna med synkron GS | 109,81 | 109,28 |
+| Ny kärna med `--threaded-gs` | 82,27 | 145,85 |
+
+Alla nådde 894 032 XGKICK och 2 719 582 GS-primitiver med Halted=0.
+Mätningen inkluderar tömning av renderingskön. Proverna kördes delvis
+samtidigt och bara baslinjen profilerades. Tiderna är därför ungefärliga.
+Sekvensen omfattar uppstart, menyer och början av banan. 40,7 emulerade
+sekunder på 82,27 s motsvarar cirka 49 % av realtid för hela sekvensen.
+
+Av 44 867 perf-sampel låg 23,1 % i DrawTriangle och 16,6 % i CommitPixel.
+GS stegar nu längs triangelkanterna, återanvänder läst färg vid blandning
+och maskning och rensar hela block när färg- och djupytorna tillåter det.
+EE och IOP kan hoppa över verifierade vänteloopar även när ett tidssteg
+börjar mitt i loopen. Koden läses om vid varje tidssteg.
+
+Med separat GS-tråd ritas kommandona i ordning. Kön rymmer åtta grupper
+om 2 048 kommandon. Bildläsning, VRAM-läsning, återställning och avslut
+väntar in ritningen. SIGNAL, FINISH och LABEL hanteras på emuleringstråden.
+
+### Kontroll av färgkanaler
+
+När jag jämförde körlägena fick jag olika färger i fyra bilder. Vid
+XGKICK var RGBA-värdet (0, 0, 255, 255) men GIF lämnade ibland vidare
+(0, 255, 255, 255). GIF läser nu alla fyra orden från samma två
+64-bitarsvärden. Ett regressionstest kontrollerar 16 384 färgpaket i
+vardera läget. Efter ändringen var alla åtta PPM-filer bytevis identiska
+mellan körlägena. Detta kontrollerar överensstämmelse mellan körningarna.
+Jämförelse med fysisk PS2 återstår.
+
+### Bild och ljud per bildruta
+
+Ett lokalt test anropade Ps2Adapter från UI-bygget utan att öppna ett
+fönster. Kontrollen använde en kopia av samma adapter med synkron GS.
+Båda körde 2 500 RunFrame med skriptad handkontroll, läste bild och
+ljud varje gång och sparade var hundrade bild som BGRA.
+
+| Intervall | Synkron GS | Separat GS-tråd |
+|---|---:|---:|
+| Bildruta 1–2 000 | 72,61 s | 81,63 s |
+| Bildruta 2 001–2 500 | 38,37 s | 28,54 s |
+| Hela körningen | 110,98 s | 110,17 s |
+
+Samtliga 25 bilder matchade bytevis. Antal XGKICK, antal ljudvärden
+skilda från noll och toppnivå matchade för varje hundratal bildrutor.
+Ljudbufferten vid varje mätpunkt hade 1 600 värden i 48 kHz stereo.
+Ljudkvalitet och presentation i ett öppet UI återstår att kontrollera.
+Ps2Adapter använder separat GS-tråd för vinsten på banan. Headless
+behåller synkron GS som standard för jämförelser.
+
+Efter tidsmätningarna fick färginterpoleringen en reservväg för trianglar
+med dubbla arean över 2²⁴. Om XYOFFSET ändras mellan hörnen kan spannet
+överstiga 4 096 pixlar. Testet gav först 255 i stället för 254 i röd kanal
+vid (1, 1). Med vanlig heltalsdivision för dessa trianglar passerade
+44 av 44 tester med både aktiverad och avstängd tiered compilation.
+
+Ett nytt prov med slutbygget och `--threaded-gs` tog 76,83 s till
+12 miljarder instruktioner. Alla åtta bilder matchade den synkrona
+referenskörningen. En ren export av PS2-projektet byggde med noll
+varningar och noll fel och klarade alla 44 tester.

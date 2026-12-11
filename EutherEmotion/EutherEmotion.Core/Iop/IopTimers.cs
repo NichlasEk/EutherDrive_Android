@@ -45,7 +45,7 @@ public sealed class IopTimers
             ref var c = ref _ch[i];
             int prescale = GetPrescale(i, c.Mode);
             c.SubCycles += iopCycles;
-            long ticks = c.SubCycles / prescale;
+            long ticks = prescale == 1 ? c.SubCycles : c.SubCycles / prescale;
             if (ticks <= 0) continue;
             c.SubCycles -= ticks * prescale;
 
