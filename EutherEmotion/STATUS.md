@@ -2,14 +2,14 @@
 
 **Senast uppdaterad:** 2026-12-11  
 **Branch:** `main`  
-**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **19/19** enhetstester gröna.
+**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **28/28** enhetstester gröna.
 
 ---
 
 ## Verifierade milstolpar
 
 - **PS2 BIOS (`ps2-0160a-20010427.bin`):** Bootar hela Sony-kerneln, initierar 32 MB RDRAM, TLB/KSEG3, IOP, SIF, SPU2, CDVD och startar `OSDSYS` med **ren, korrekt 4:3-bild live i `EutherDrive.UI`** ("Sony Computer Entertainment" + glödande ljuspunkter med korrekt interlace-scanout och `ALPHA_1/2`-blending).
-- ***Gradius V* (`GRADIUS_V.iso`, `SLUS_207.12;1`):** Fast-bootar genom riktig Sony PS2 BIOS-kernel, läser 2340-bytes Mode2 CD-sektorer (`ReadCD` `dataPattern=2`), streamar `IOPRP280.IMG` via CDVD DMA ch3, startar om IOP, slutför `SIF_RPC` (`smflg=0x70000`), initierar `PMODE=0x8067` / 640×448 display (`DISPFB1/2`), och kör **0 oimplementerade instruktionsvarningar** (efter `PPACB`/`PEXTUH`/`PEXTUB`) i ~38 MIPS!
+- **Gradius V (SLUS_207.12)** visar minneskortsdialogen i 640×448 med EE-tolken. Simulerat vänster och kryss väljer Yes och tar spelet vidare till Konami-loggan. Testet använder en ISO med 2048 byte per sektor och amerikansk BIOS 0160a från 2001-04-27. Se [körprotokollet](EXPERIMENT.md) för begränsningar och reproduktion.
 - **EutherDrive-integration:** `Ps2Adapter` är kopplad i `EutherDrive.Core` och `EutherDrive.UI` med stöd för `.elf`, `.iso` (med automatisk BIOS-detektering) och 4 MB PS2 BIOS `.bin`.
 
 ---
@@ -30,10 +30,10 @@
 
 ## Nästa steg (när vi fortsätter)
 
-1. **GS-texturer & VRAM-layout (löser *Gradius V*-grafiken):**
-   - Stöd för `PSMT8` / `PSMT4` CLUT-paletttexturer (`TEX0` `CBP`/`CPSM`/`CSM`/`CSA`/`CLD` + CLUT-cache) och `PSMCT16`/`PSMCT24`.
-   - Korrekt GS VRAM page/block/column-swizzling för `PSMCT32` / `PSMCT16` / `PSMT8` / `PSMT4` i `BITBLTBUF`/`HWREG` och textursampling.
-   - Z-buffert (`ZBUF_1`/`ZBUF_2`, `TEST_1`/`TEST_2` ZTE/ZTST/ATE/ATST) för korrekt 3D-djupordning.
+1. **Gradius V och GS**
+   Följ upp övergången från Konami-loggan till titelmenyn och spelstart. Se [senaste körningarna](EXPERIMENT.md).
+   Sidlayouten för PSMCT32, PSMCT16, PSMCT16S, PSMT8 och PSMT4 har kontrollerats.
+   Paletthantering, perspektivkorrektion och full VU-pipelining återstår.
 2. **Prestanda & JIT:**
    - Lägg till exekveringsräknare (hot-block-tröskel, t.ex. 32 körningar) i `EeJit` så kalla init-block tolkas medan varma spel- och loopblock JIT-kompileras.
    - Utöka `EeJit` med branch-linking samt inlining av FPU/VU0/MMI för högre FPS i riktiga spel.

@@ -12,8 +12,210 @@ internal static unsafe class Program
     private static int _passed;
     private static int _failed;
 
+    private static void TestGsSharedEdge()
+    {
+        using var gs = new Core.Video.SoftwareGsRenderer();
+        gs.Reset();
+        gs.WriteInternalRegister(0, 4 | (1 << 6)); // alpha-blended triangle strip
+        gs.WriteInternalRegister(1, 0x40000080);
+        foreach (ulong xyz in new ulong[] { 0, 0x00400000, 0x40, 0x00400040 })
+            gs.WriteInternalRegister(5, xyz);
+        var fb = gs.GetFrameBufferBgra32(out _, out _, out int stride);
+        for (int y = 0; y <= 4; y++)
+        for (int x = 0; x <= 4; x++)
+            AssertEq(fb[y * stride + x * 4 + 2], (byte)(x < 4 && y < 4 ? 64 : 0), $"Strip coverage {x},{y}");
+    }
+
+    private static void TestGifPackedXyzf()
+    {
+        using var ps2 = new Ps2System();
+        ps2.Gs.WriteInternalRegister(0x18, 27648ul | (29184ul << 32));
+        ulong tag = 1ul | (1ul << 15) | (1ul << 46) | (6ul << 47) | (3ul << 60);
+        ps2.Gif.WriteQword(Vector128.Create(tag, 0x441ul).AsUInt32());
+        ps2.Gif.WriteQword(Vector128.Create(255u, 32u, 64u, 128u));
+        ps2.Gif.WriteQword(Vector128.Create(29083u, 32468u, 1572480u, 0u));
+        ps2.Gif.WriteQword(Vector128.Create(38929u, 33083u, 1572480u, 0u));
+        var fb = ps2.Gs.GetFrameBufferBgra32(out _, out _, out int stride);
+        AssertEq(fb[224 * stride + 320 * 4 + 2], (byte)255, "XYZF distinct Y lanes");
+        AssertEq(fb[244 * stride + 320 * 4 + 2], (byte)0, "XYZF bottom boundary");
+    }
+
+    private static void TestGsPrimMode()
+    {
+        using var gs = new Core.Video.SoftwareGsRenderer();
+        gs.Reset();
+        Upload(gs, 0, 8, 0, 1, 0x800000FF);
+        gs.WriteInternalRegister(6, 1 | (1ul << 14) | (1ul << 35)); // DECAL, TBP=1
+        gs.WriteInternalRegister(1, 0x8000FF00);
+        gs.WriteInternalRegister(0, 6); // sprite
+        gs.WriteInternalRegister(0x1B, 0x110); // textured, UV
+        gs.WriteInternalRegister(0x1A, 0);
+        gs.WriteInternalRegister(5, 0);
+        gs.WriteInternalRegister(5, 0x100010);
+        AssertEq(gs.Vram[0], (byte)255, "PRMODE enables texture");
+        gs.WriteInternalRegister(0x1A, 1);
+        gs.WriteInternalRegister(5, 0);
+        gs.WriteInternalRegister(5, 0x100010);
+        AssertEq(gs.Vram[1], (byte)255, "PRIM restores untextured color");
+    }
+
+    private static void TestGsSurfaceFormats()
+    {
+        using var gs = new Core.Video.SoftwareGsRenderer();
+        gs.Reset();
+        gs.WriteInternalRegister(0x4C, (2ul << 24) | (1ul << 16)); // PSMCT16
+        gs.WriteInternalRegister(0x4E, (1ul << 24) | 1); // Z24 on page 1
+        gs.WriteInternalRegister(0x47, 3ul << 16); // ZTE, always
+        gs.WriteInternalRegister(0, 6);
+        gs.Vram[8192 + 6144 + 3] = 0xAC;
+        void Sprite(uint color, uint z)
+        {
+            gs.WriteInternalRegister(1, color);
+            gs.WriteInternalRegister(5, 0);
+            gs.WriteInternalRegister(5, ((ulong)z << 32) | 0x00100010);
+        }
+        Sprite(0x800000FF, 0xAA123456);
+        AssertEq(BinaryPrimitives.ReadUInt16LittleEndian(gs.Vram), (ushort)0x801F, "RGB5551 sprite");
+        AssertEq(BinaryPrimitives.ReadUInt32LittleEndian(gs.Vram[(8192 + 6144)..]), 0xAC123456u, "Z24 high byte");
+        gs.WriteInternalRegister(0x47, (3ul << 16) | (3ul << 12) | 1); // ATST never, RGB_ONLY
+        Sprite(0x0000FF00, 0x777777);
+        AssertEq(BinaryPrimitives.ReadUInt16LittleEndian(gs.Vram), (ushort)0x83E0, "RGB_ONLY preserves alpha");
+        AssertEq(BinaryPrimitives.ReadUInt32LittleEndian(gs.Vram[(8192 + 6144)..]), 0xAC123456u, "RGB_ONLY preserves Z");
+    }
+
+    private static void TestVifUnpack()
+    {
+        using var ps2 = new Ps2System();
+        void Send(params uint[] words)
+        {
+            foreach (uint word in words) ps2.Vif1.WriteFifoWord(word);
+        }
+        uint Read(int vector, int lane) => ps2.Bus.Read32(0x1100C000u + (uint)(16 * vector + 4 * lane));
+        Send(0x01000102, 0x69020000, 0xFFFF0001, 0x00040003, 0x80000005); // V3-16 skip
+        AssertEq(Read(0, 1), uint.MaxValue, "signed Y");
+        AssertEq(Read(1, 0), 0u, "skipped vector");
+        AssertEq(Read(2, 0), 4u, "X from upper halfword");
+        AssertEq(Read(2, 2), 0xFFFF8000u, "negative Z");
+        Send(0x30000000, 10, 11, 12, 13, 0x01000201, 0x62034004, 0x000081FF, 0x07001234);
+        AssertEq(Read(4, 3), 255u, "unsigned S-8 broadcast");
+        AssertEq(Read(5, 1), 11u, "fill from ROW");
+        AssertEq(Read(6, 2), 129u, "partial cycle");
+        AssertEq(ps2.Vif1.Mark, 0x1234u, "command after padding");
+        Send(0x01000101, 0x31000000, 99, 98, 97, 96, 0x20000000, 0xE4, 0x7C010004, 1, 2, 3, 4);
+        AssertEq(Read(4, 0), 1u, "unmasked data");
+        AssertEq(Read(4, 1), 11u, "row substitution");
+        AssertEq(Read(4, 2), 99u, "column substitution");
+        AssertEq(Read(4, 3), 255u, "protected lane");
+    }
+
+    private static void TestVuDelayAndConversion()
+    {
+        using var ps2 = new Ps2System();
+        const uint code = 0x11008000;
+        const uint nop = 0x2FF;
+        void Pair(uint index, uint lower, uint upper)
+        {
+            ps2.Bus.Write32(code + index * 8, lower);
+            ps2.Bus.Write32(code + index * 8 + 4, upper);
+        }
+        ps2.Vu1.Vf[1] = Vector128.Create(-32, 64, 16, 0).AsSingle();
+        Pair(0, 0x40000002, nop); // B +2 -> pair 3
+        Pair(1, 0x10010007, 0x01E2093D); // delay: IADDIU vi1,vi0,7 | ITOF4 vf2,vf1
+        Pair(2, 0x10010009, nop); // skipped
+        Pair(3, 0x8000033C, 0x41E3117D); // FTOI4 vf3,vf2 + E
+        Pair(4, 0x80041BFC, nop); // MTIR vi4,vf3x in E delay
+        ps2.Vu1.ExecuteMicro(0, 0, 0, 10);
+        AssertEq(ps2.Vu1.Vi[1], (ushort)7, "Branch delay slot");
+        AssertEq(ps2.Vu1.Vf[2].GetElement(0), -2f, "ITOF4");
+        AssertEq(ps2.Vu1.Vf[3].AsInt32().GetElement(1), 64, "FTOI4");
+        AssertEq(ps2.Vu1.Vi[4], (ushort)0xFFE0, "End delay slot MTIR");
+        AssertEq(ps2.Vu1.Pc, 40u, "MSCNT resume address");
+        ps2.Vu1.Vf[14] = Vector128.Create(1f, 2f, 3f, 4f);
+        Pair(0, 0x806077BE, nop); // ERCPR P,vf14w
+        Pair(1, 0x8117067C, nop | 0x40000000); // MFP.x vf23,P
+        Pair(2, 0x8000033C, nop);
+        ps2.Vu1.ExecuteMicro(0, 0, 0, 4);
+        AssertEq(ps2.Vu1.Vf[23].GetElement(0), 0.25f, "ERCPR and MFP.x");
+        AssertEq(ps2.Vu1.Vf[23].GetElement(1), 0f, "MFP lane mask");
+    }
+    private static void TestCdFraming()
+    {
+        string path = Path.GetTempFileName();
+        try
+        {
+            var image = new byte[17 * 2048];
+            "\u0001CD001"u8.CopyTo(image.AsSpan(16 * 2048));
+            image[2048] = 0xA5;
+            image[4095] = 0x5A;
+            File.WriteAllBytes(path, image);
+            using var disc = Core.Loader.Iso9660Disc.Open(path);
+            var buffer = new byte[2353];
+            foreach (int size in new[] { 2048, 2328, 2340, 2352 })
+            {
+                Array.Fill(buffer, (byte)0xCC);
+                Assert(disc.ReadSectorWithSize(1, size, buffer), "Read cooked CD");
+                int offset = Math.Max(0, size - 2328);
+                Assert(buffer.AsSpan(offset, 2048).SequenceEqual(image.AsSpan(2048, 2048)), "Payload alignment");
+                AssertEq(buffer[size], (byte)0xCC, "DMA boundary");
+                if (offset > 0)
+                    AssertEq(BinaryPrimitives.ReadUInt32LittleEndian(buffer.AsSpan(offset - 12)), 0x02010200u, "MSF and mode");
+            }
+        }
+        finally { File.Delete(path); }
+    }
+
+    private static void Upload(Core.Video.SoftwareGsRenderer gs, int format, int x, int y, int count, params ulong[] data)
+    {
+        gs.WriteInternalRegister(0x50, ((ulong)format << 56) | (2ul << 48));
+        gs.WriteInternalRegister(0x51, ((ulong)x << 32) | ((ulong)y << 48));
+        gs.WriteInternalRegister(0x52, (uint)count | (1ul << 32));
+        gs.WriteInternalRegister(0x53, 0);
+        foreach (ulong word in data) gs.WriteInternalRegister(0x54, word);
+    }
+
+    private static void TestGsLayout()
+    {
+        using var gs = new Core.Video.SoftwareGsRenderer();
+        gs.Reset();
+        // Raw byte positions independently check page, block and column selection.
+        foreach (var (format, x, y, address) in new[]
+        {
+            (0, 2, 0, 16), (0, 8, 8, 768), (0, 64, 32, 24576),
+            (2, 8, 0, 2), (2, 32, 0, 2048), (10, 32, 0, 4096),
+            (0x13, 0, 2, 33), (0x13, 8, 4, 98), (0x30, 0, 0, 6144)
+        })
+        {
+            Upload(gs, format, x, y, 1, 0xAB);
+            AssertEq(gs.Vram[address], (byte)0xAB, $"GS format {format:X} at {x},{y}");
+        }
+        Upload(gs, 0x14, 0, 2, 1, 0xA);
+        Upload(gs, 0x14, 4, 0, 1, 0xB);
+        AssertEq(gs.Vram[32], (byte)0xAB, "Indexed nibble lanes");
+    }
+
+    private static void TestGsPackedTransfer()
+    {
+        using var gs = new Core.Video.SoftwareGsRenderer();
+        gs.Reset();
+        Upload(gs, 0x1B, 0, 0, 4, 0xDDCCBBAA);
+        Upload(gs, 1, 0, 0, 4, 0x0807060504030201, 0x0C0B0A09);
+        Upload(gs, 0x24, 0, 0, 1, 3);
+        Upload(gs, 0x2C, 1, 0, 1, 4);
+        AssertEq(BinaryPrimitives.ReadUInt32LittleEndian(gs.Vram), 0xA3030201u, "4HL preserves RGB");
+        AssertEq(BinaryPrimitives.ReadUInt32LittleEndian(gs.Vram[4..]), 0x4B060504u, "4HH preserves RGB");
+        AssertEq(BinaryPrimitives.ReadUInt32LittleEndian(gs.Vram[16..]), 0xCC090807u, "RGB spans HWREG");
+        AssertEq(BinaryPrimitives.ReadUInt32LittleEndian(gs.Vram[20..]), 0xDD0C0B0Au, "RGB preserves alpha");
+    }
+
+
     public static int Main()
     {
+        Run("CD raw sector framing from ISO", TestCdFraming);
+        Run("GS 16-bit FRAME, Z24 and RGB_ONLY", TestGsSurfaceFormats);
+        Run("GS attribute selection with PRMODECONT", TestGsPrimMode);
+        Run("GS translucent triangle strip owns shared edge once", TestGsSharedEdge);
+        Run("GS physical page, block and column addresses", TestGsLayout);
+        Run("GS RGB24 stream and high indexed lanes", TestGsPackedTransfer);
         Run("EventScheduler ordering & cancel", TestScheduler);
         Run("EeMemory page-table mirrors & 128-bit access", TestMemoryAndBus);
         Run("R5900 ALU, 64-bit, MULT/MADD & PLZCW", TestR5900Alu);
@@ -25,7 +227,10 @@ internal static unsafe class Program
         Run("GIF PATH3 DMA -> Software GS rasterizer & scanout", TestGifAndSoftwareGs);
         Run("Software GS CSR VSync/FINISH, texture & alpha blending", TestGsCsrTextureAlpha);
         Run("Software GS PSMT8/PSMT4 CLUT textures, Z-buffer & alpha test", TestGsClutAndDepthAlpha);
+        Run("GIF PACKED XYZF2 keeps Y independent of Z", TestGifPackedXyzf);
         Run("GIF PACKED 128-bit RGBAQ & XYZ2 unpacking", TestGifPackedMode);
+        Run("VIF1 packed vectors, skip, fill and mask", TestVifUnpack);
+        Run("VU1 branch and end delay slots, ITOF4, FTOI4 and MTIR", TestVuDelayAndConversion);
         Run("VU1 micro-mode XGKICK -> GIF PATH1 -> GS scanout", TestVu1XgKick);
         Run("HardwareGsRenderer GPU triangle/sprite batching", TestHardwareGsBatcher);
         Run("SPU2 48-voice PS-ADPCM decoder & stereo mixer", TestSpu2Adpcm);

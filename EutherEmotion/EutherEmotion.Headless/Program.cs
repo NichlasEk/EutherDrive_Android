@@ -18,12 +18,14 @@ internal static class Program
         string? biosPath = null;
         string? isoPath = null;
         string? dumpPpm = null;
-        int maxSteps = 1_000_000;
+        long maxSteps = 1_000_000;
         bool trace = false;
         bool logMmio = false;
         bool noJit = false;
         bool bench = false;
         bool hotspots = false;
+        var pad = new Queue<(long Step, string Button)>();
+        long previousStep = -1;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -42,7 +44,17 @@ internal static class Program
                     dumpPpm = args[++i];
                     break;
                 case "--steps" when i + 1 < args.Length:
-                    maxSteps = int.Parse(args[++i]);
+                    maxSteps = long.Parse(args[++i]);
+                    break;
+                case "--pad":
+                    if (i + 2 >= args.Length || !long.TryParse(args[++i], out long step) ||
+                        step <= previousStep || args[i + 1] is not ("up" or "down" or "left" or "right" or "cross" or "circle" or "start" or "release"))
+                    {
+                        Console.Error.WriteLine("Expected --pad STEP BUTTON with increasing nonnegative steps.");
+                        return 1;
+                    }
+                    previousStep = step;
+                    pad.Enqueue((step, args[++i]));
                     break;
                 case "--trace":
                     trace = true;
@@ -125,7 +137,7 @@ internal static class Program
         }
 
         var sw = Stopwatch.StartNew();
-        int executed = 0;
+        long executed = 0;
         var eeSamples = hotspots ? new Dictionary<uint, int>() : null;
         var iopSamples = hotspots ? new Dictionary<uint, int>() : null;
         var lastSyscalls = hotspots ? new Queue<string>(20) : null;
@@ -137,23 +149,30 @@ internal static class Program
                 lastSyscalls.Enqueue($"  syscall 0x{num:X2} pc=0x{ps2.Ee.State.Pc:X8} ra=0x{ps2.Ee.State.ReadGprU32(31):X8} a0=0x{ps2.Ee.State.ReadGprU32(4):X8}");
                 return false;
             };
-            while (executed < maxSteps && ps2.Ee.State.Halted == 0)
-            {
-                int ran = ps2.RunInstructions(Math.Min(10000, maxSteps - executed));
-                if (ran <= 0) break;
-                executed += ran;
-                if (executed > maxSteps * 2 / 3)
-                {
-                    uint ep = ps2.Ee.State.Pc & ~0xFu;
-                    uint ip = ps2.Iop.Pc & ~0xFu;
-                    eeSamples![ep] = eeSamples.GetValueOrDefault(ep) + 1;
-                    iopSamples![ip] = iopSamples.GetValueOrDefault(ip) + 1;
-                }
-            }
         }
-        else
+
+        while (executed < maxSteps && ps2.Ee.State.Halted == 0)
         {
-            executed = ps2.RunInstructions(maxSteps);
+            while (pad.TryPeek(out var change) && change.Step <= executed)
+            {
+                string key = pad.Dequeue().Button;
+                ps2.IopBus.Sio2.SetPadButtons(
+                    select: false, start: key == "start", up: key == "up", right: key == "right",
+                    down: key == "down", left: key == "left", l2: false, r2: false, l1: false, r1: false,
+                    triangle: false, circle: key == "circle", cross: key == "cross", square: false);
+                Console.WriteLine($"Pad at {executed} instructions: {key}");
+            }
+            long stop = pad.TryPeek(out var next) ? Math.Min(maxSteps, next.Step) : maxSteps;
+            int ran = ps2.RunInstructions((int)Math.Min(hotspots ? 10000 : 1 << 30, stop - executed));
+            if (ran <= 0) break;
+            executed += ran;
+            if (hotspots && executed > maxSteps - maxSteps / 3)
+            {
+                uint ep = ps2.Ee.State.Pc & ~0xFu;
+                uint ip = ps2.Iop.Pc & ~0xFu;
+                eeSamples![ep] = eeSamples.GetValueOrDefault(ep) + 1;
+                iopSamples![ip] = iopSamples.GetValueOrDefault(ip) + 1;
+            }
         }
         sw.Stop();
 
@@ -188,6 +207,7 @@ internal static class Program
                 Console.WriteLine($"    0x{kv.Key:X8}: {kv.Value} samples");
             var swGs = ps2.Gs as EutherEmotion.Core.Video.SoftwareGsRenderer;
             Console.WriteLine($"  GS CSR=0x{swGs?.Csr:X} IMR=0x{swGs?.Imr:X} SIGLBLID=0x{swGs?.SigLblId:X} Signals={swGs?.SignalCount} Finishes={swGs?.FinishCount}");
+            Console.WriteLine($"  VU1 pairs={ps2.Vu1.MicroInstructionsExecuted} limits={ps2.Vu1.StepLimitHits} tags={ps2.Vu1.GifTags} payloadQwords={ps2.Vu1.GifPayloadQwords}");
             Console.WriteLine($"  VIF1: {ps2.Vif1.DebugState}");
             Console.WriteLine($"  GV_STATE: 499620=0x{ps2.Bus.Read32(0x499620):X} 499630=0x{ps2.Bus.Read64(0x499630):X} 499638=0x{ps2.Bus.Read64(0x499638):X} 499688=0x{ps2.Bus.Read32(0x499688):X} 4996D0=0x{ps2.Bus.Read32(0x4996D0):X} 4996D8=0x{ps2.Bus.Read32(0x4996D8):X}");
             Console.WriteLine("  Last EE Syscalls:");
@@ -256,6 +276,9 @@ internal static class Program
         Console.WriteLine("Usage:");
         Console.WriteLine("  --elf <path>   [--steps N] [--trace]");
         Console.WriteLine("  --bios <path>  [--steps N] [--trace]");
+        Console.WriteLine("  --iso <path> [--bios <path>] [--no-jit] [--hotspots] [--dump-ppm <path>]");
+        Console.WriteLine("  --pad STEP BUTTON  Replace pad state after STEP instructions, repeat in order.");
+        Console.WriteLine("                     up, down, left, right, cross, circle, start, release");
         Console.WriteLine("  --bench        Run EE interpreter speed benchmark");
     }
 }

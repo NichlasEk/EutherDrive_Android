@@ -27,6 +27,9 @@ public sealed unsafe class Vu1Unit
 
     public long MicroInstructionsExecuted { get; private set; }
     public long XgKicks { get; private set; }
+    public long StepLimitHits { get; private set; }
+    public long GifTags { get; private set; }
+    public long GifPayloadQwords { get; private set; }
     public Action<string>? Log { get; set; }
 
     public Vu1Unit(byte* codeMem, byte* dataMem, GifController gif)
@@ -51,6 +54,7 @@ public sealed unsafe class Vu1Unit
         XItop = 0;
         MicroInstructionsExecuted = 0;
         XgKicks = 0;
+        StepLimitHits = GifTags = GifPayloadQwords = 0;
     }
 
     public void ExecuteMicro(uint startAddrWords, uint xtop, uint xitop, int maxSteps = 65536)
@@ -73,6 +77,9 @@ public sealed unsafe class Vu1Unit
 
             uint nextPc = (Pc + 8u) & 0x3FF8u;
 
+            // Only a branch from the preceding pair redirects this pair's successor.
+            uint successor = branchPending ? branchTarget & 0x3FF8u : nextPc;
+            branchPending = false;
             ExecuteUpper(upper);
             if (iBit)
             {
@@ -87,22 +94,14 @@ public sealed unsafe class Vu1Unit
             Vi[0] = 0;
             MicroInstructionsExecuted++;
 
+            Pc = successor; // MSCNT resumes after the E delay pair.
             if (endPending)
-                break;
-
-            if (branchPending)
-            {
-                Pc = branchTarget & 0x3FF8u;
-                branchPending = false;
-            }
-            else
-            {
-                Pc = nextPc;
-            }
+                return;
 
             if (eBit)
                 endPending = true;
         }
+        StepLimitHits++;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -176,13 +175,27 @@ public sealed unsafe class Vu1Unit
                 uint op2 = ((upper >> 4) & 0x7Cu) | (upper & 3u);
                 switch (op2)
                 {
-                    case 0x04: WriteVf(ft, Vector128.Create((float)(int)BitConverter.SingleToInt32Bits(s.GetElement(0)), (float)(int)BitConverter.SingleToInt32Bits(s.GetElement(1)), (float)(int)BitConverter.SingleToInt32Bits(s.GetElement(2)), (float)(int)BitConverter.SingleToInt32Bits(s.GetElement(3))), dest); break; // ITOF0
-                    case 0x14: WriteVf(ft, Vector128.Create(BitConverter.Int32BitsToSingle((int)s.GetElement(0)), BitConverter.Int32BitsToSingle((int)s.GetElement(1)), BitConverter.Int32BitsToSingle((int)s.GetElement(2)), BitConverter.Int32BitsToSingle((int)s.GetElement(3))), dest); break; // FTOI0
-                    case 0x15: WriteVf(ft, Vector128.Create(BitConverter.Int32BitsToSingle((int)(s.GetElement(0) * 16f)), BitConverter.Int32BitsToSingle((int)(s.GetElement(1) * 16f)), BitConverter.Int32BitsToSingle((int)(s.GetElement(2) * 16f)), BitConverter.Int32BitsToSingle((int)(s.GetElement(3) * 16f))), dest); break; // FTOI4
+                    case >= 0x10 and <= 0x17:
+                    {
+                        int fractionalBits = (op2 & 3) switch { 0 => 0, 1 => 4, 2 => 12, _ => 15 };
+                        float scale = 1 << fractionalBits;
+                        if (op2 < 0x14)
+                            WriteVf(ft, Vector128.ConvertToSingle(s.AsInt32()) / scale, dest);
+                        else
+                        {
+                            var scaled = s * scale;
+                            var result = Vector128.ConvertToInt32(scaled);
+                            var overflow = Vector128.GreaterThanOrEqual(scaled, Vector128.Create(2147483648f));
+                            WriteVf(ft, Vector128.ConditionalSelect(overflow.AsInt32(), Vector128.Create(int.MaxValue), result).AsSingle(), dest);
+                        }
+                        break;
+                    }
                     case 0x18: WriteAcc(s * Vector128.Create(t.GetElement(0)), dest); break; // MULAx
                     case 0x19: WriteAcc(s * Vector128.Create(t.GetElement(1)), dest); break; // MULAy
                     case 0x1A: WriteAcc(s * Vector128.Create(t.GetElement(2)), dest); break; // MULAz
                     case 0x1B: WriteAcc(s * Vector128.Create(t.GetElement(3)), dest); break; // MULAw
+                    case >= 0x00 and <= 0x03: WriteAcc(s + Vector128.Create(t.GetElement((int)op2)), dest); break;
+                    case >= 0x04 and <= 0x07: WriteAcc(s - Vector128.Create(t.GetElement((int)op2 & 3)), dest); break;
                     case 0x08: WriteAcc(Acc + s * Vector128.Create(t.GetElement(0)), dest); break; // MADDAx
                     case 0x09: WriteAcc(Acc + s * Vector128.Create(t.GetElement(1)), dest); break; // MADDAy
                     case 0x0A: WriteAcc(Acc + s * Vector128.Create(t.GetElement(2)), dest); break; // MADDAz
@@ -250,7 +263,7 @@ public sealed unsafe class Vu1Unit
                 branchTarget = (uint)(nextPc + imm11 * 8);
                 break;
             case 0x21: // BAL
-                Vi[ft & 15] = (ushort)((nextPc + 8) >> 3);
+                Vi[ft & 15] = (ushort)(((nextPc + 8) & 0x3FF8) >> 3);
                 branchPending = true;
                 branchTarget = (uint)(nextPc + imm11 * 8);
                 break;
@@ -259,9 +272,9 @@ public sealed unsafe class Vu1Unit
                 branchTarget = (uint)(Vi[fs & 15] << 3);
                 break;
             case 0x25: // JALR
-                Vi[ft & 15] = (ushort)((nextPc + 8) >> 3);
-                branchPending = true;
                 branchTarget = (uint)(Vi[fs & 15] << 3);
+                Vi[ft & 15] = (ushort)(((nextPc + 8) & 0x3FF8) >> 3);
+                branchPending = true;
                 break;
             case 0x28: if (Vi[fs & 15] == Vi[ft & 15]) { branchPending = true; branchTarget = (uint)(nextPc + imm11 * 8); } break; // IBEQ
             case 0x29: if (Vi[fs & 15] != Vi[ft & 15]) { branchPending = true; branchTarget = (uint)(nextPc + imm11 * 8); } break; // IBNE
@@ -293,6 +306,27 @@ public sealed unsafe class Vu1Unit
                         uint op2 = ((lower >> 4) & 0x7Cu) | (lower & 3u);
                         switch (op2)
                         {
+                            case 0x30: WriteVf(ft, Vf[fs], dest); break; // MOVE
+                            case 0x31: // MR32
+                            {
+                                var src = Vf[fs];
+                                WriteVf(ft, Vector128.Create(src.GetElement(1), src.GetElement(2), src.GetElement(3), src.GetElement(0)), dest);
+                                break;
+                            }
+                            case 0x3C: // MTIR
+                                Vi[ft & 15] = (ushort)Vf[fs].AsInt32().GetElement((int)(dest & 3));
+                                break;
+                            case 0x3D: // MFIR
+                                WriteVf(ft, Vector128.Create((int)(short)Vi[fs & 15]).AsSingle(), dest);
+                                break;
+                            case 0x36: // LQD
+                                if ((fs & 15) != 0) Vi[fs & 15]--;
+                                WriteVf(ft, Vector128.Load((float*)(_dataMem + (Vi[fs & 15] & 1023) * 16)), dest);
+                                break;
+                            case 0x37: // SQD
+                                if ((ft & 15) != 0) Vi[ft & 15]--;
+                                StoreVf(_dataMem + (Vi[ft & 15] & 1023) * 16, Vf[fs], dest);
+                                break;
                             case 0x34: // LQI
                             {
                                 uint addr = (uint)(Vi[fs & 15] * 16) & 0x3FF0u;
@@ -322,6 +356,15 @@ public sealed unsafe class Vu1Unit
                                 float num = Vf[fs].GetElement((int)((lower >> 21) & 3u));
                                 float den = MathF.Sqrt(MathF.Abs(Vf[ft].GetElement((int)((lower >> 23) & 3u))));
                                 Q = den != 0f ? num / den : 0f;
+                                break;
+                            }
+                            case 0x64: // MFP
+                                WriteVf(ft, Vector128.Create(P), dest);
+                                break;
+                            case 0x7A: // ERCPR
+                            {
+                                float input = Vf[fs].GetElement((int)(dest & 3));
+                                P = input == 0 ? 0 : 1f / input;
                                 break;
                             }
                             case 0x68: Vi[ft & 15] = (ushort)XTop; break;  // XTOP  (11010_111100)
@@ -356,6 +399,8 @@ public sealed unsafe class Vu1Unit
             addr = (addr + 1u) & 0x3FFu;
 
             int qwords = flg == 0 ? nloop * nreg : flg == 1 ? (nloop * nreg + 1) / 2 : nloop;
+            GifTags++;
+            GifPayloadQwords += qwords;
             for (int i = 0; i < qwords; i++)
             {
                 _gif.WriteQword(Vector128.Load((uint*)(_dataMem + (addr * 16u))));

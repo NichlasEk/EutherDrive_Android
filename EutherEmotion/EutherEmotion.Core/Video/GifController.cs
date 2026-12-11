@@ -112,7 +112,8 @@ public sealed class GifController
                     case 0x04: // XYZF2 (or XYZF3 if ADC bit w3[15] is set)
                     {
                         bool adc = (w3 & 0x8000u) != 0;
-                        ulong xyzf = (w0 & 0xFFFFul) | ((w1 & 0xFFFFul) << 16) | (((w2 >> 4) & 0xFFFFFFul) << 32) | (((w3 >> 4) & 0xFFul) << 56);
+                        ulong xy = (lo & 0xFFFFul) | ((lo >> 16) & 0xFFFF0000ul);
+                        ulong xyzf = xy | (((hi >> 4) & 0xFFFFFFul) << 32) | (((hi >> 36) & 0xFFul) << 56);
                         _gs.WriteInternalRegister(adc ? (byte)0x0C : (byte)0x04, xyzf);
                         break;
                     }

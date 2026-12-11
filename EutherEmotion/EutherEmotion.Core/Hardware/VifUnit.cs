@@ -46,6 +46,8 @@ public sealed unsafe class VifUnit
     private uint _unpackAddr;
     private int _unpackVn;
     private int _unpackVl;
+    private readonly uint[] _vector = new uint[4];
+    private int _vectorsLeft, _component, _cycleIndex, _cl, _wl;
 
     public VifUnit(int id, byte* vuCode, int vuCodeSize, byte* vuData, int vuDataSize, GifController? gif)
     {
@@ -163,11 +165,73 @@ public sealed unsafe class VifUnit
                 break;
 
             case State.Unpack:
-                // Fast V4-32 / raw word unpack into VU Data memory
-                *(uint*)(_vuData + (_unpackAddr & (uint)_vuDataMask)) = word;
-                _unpackAddr += 4;
+                UnpackWord(word);
                 if (--_wordsRemaining <= 0) _state = State.Command;
                 break;
+        }
+    }
+
+    private void UnpackWord(uint word)
+    {
+        int bits = _unpackVl == 3 ? 16 : 32 >> _unpackVl;
+        for (int shift = 0; shift < 32 && _vectorsLeft > 0; shift += bits)
+        {
+            uint value = word >> shift;
+            if (_unpackVl == 3) // V4-5 RGB5551
+            {
+                _vector[0] = (value & 31) << 3;
+                _vector[1] = (value >> 2) & 248;
+                _vector[2] = (value >> 7) & 248;
+                _vector[3] = (value >> 8) & 128;
+            }
+            else
+            {
+                if (bits < 32)
+                    value = (Code & 0x4000) != 0 ? value & ((1u << bits) - 1)
+                        : (uint)((int)(value << (32 - bits)) >> (32 - bits));
+                _vector[_component++] = value;
+                if (_component < _unpackVn) continue;
+                _component = 0;
+                // Broadcast scalar and XY. Choose zero for undefined V3.W.
+                if (_unpackVn == 1) _vector[1] = _vector[2] = _vector[3] = value;
+                if (_unpackVn == 2) { _vector[2] = _vector[0]; _vector[3] = value; }
+                if (_unpackVn == 3) _vector[3] = 0;
+            }
+            WriteVector(false);
+            while (_vectorsLeft > 0 && _cycleIndex >= _cl)
+                WriteVector(true);
+        }
+    }
+
+    private void WriteVector(bool fill)
+    {
+        int column = Math.Min(3, _cycleIndex);
+        uint mask = (Code & 0x10000000) != 0 ? Mask >> (column * 8) : 0;
+        uint* dst = (uint*)(_vuData + (_unpackAddr & (uint)_vuDataMask));
+        for (int lane = 0; lane < 4; lane++, mask >>= 2)
+        {
+            switch (mask & 3)
+            {
+                case 1: dst[lane] = Row[lane]; break;
+                case 2: dst[lane] = Col[column]; break;
+                case 3: break; // protected
+                default:
+                    uint data = fill ? Row[lane] : _vector[lane];
+                    if (!fill && _unpackVl != 3)
+                    {
+                        if (Mode is 1 or 2) data += Row[lane];
+                        if (Mode is 2 or 3) Row[lane] = data;
+                    }
+                    dst[lane] = data;
+                    break;
+            }
+        }
+        _vectorsLeft--;
+        _unpackAddr += 16;
+        if (++_cycleIndex == _wl)
+        {
+            _cycleIndex = 0;
+            if (_cl > _wl) _unpackAddr += (uint)(_cl - _wl) * 16;
         }
     }
 
@@ -185,8 +249,14 @@ public sealed unsafe class VifUnit
             _unpackVn = (int)((cmd >> 2) & 3u) + 1;
             _unpackVl = (int)(cmd & 3u);
             int count = num == 0 ? 256 : (int)num;
-            int bitsPerElem = 32 >> _unpackVl;
-            int totalBits = count * _unpackVn * bitsPerElem;
+            _component = _cycleIndex = 0;
+            _vectorsLeft = count;
+            _cl = (int)(Cycle & 255);
+            _wl = (int)((Cycle >> 8) & 255);
+            if (_wl == 0) _wl = 256;
+            if (_cl == 0) _cl = 256;
+            int inputs = _wl <= _cl ? count : count / _wl * _cl + Math.Min(count % _wl, _cl);
+            int totalBits = inputs * (_unpackVl == 3 ? 16 : _unpackVn * (32 >> _unpackVl));
             _wordsRemaining = (totalBits + 31) / 32;
             _unpackAddr = (imm & 0x3FFu) * 16u;
             if ((imm & 0x8000u) != 0 && _id == 1)

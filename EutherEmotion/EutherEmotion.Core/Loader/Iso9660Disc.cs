@@ -134,6 +134,28 @@ public sealed class Iso9660Disc : IDisposable
         if (dest.Length < requestedBytes || lsn >= Info.TotalSectors)
             return false;
 
+        // A cooked CD image omits the Mode 2 Form 1 framing. CDVD clients
+        // asking for 2340/2352 bytes still expect the payload after the header.
+        if (_sectorSize == 2048 && !Info.IsDvd && requestedBytes is 2328 or 2340 or 2352)
+        {
+            Span<byte> sector = dest[..requestedBytes];
+            sector.Clear(); // Original XA metadata and EDC/ECC are unavailable.
+            int prefix = requestedBytes - 2328;
+            if (prefix != 0)
+            {
+                if (prefix == 24) sector.Slice(1, 10).Fill(0xFF);
+                Span<byte> header = sector.Slice(prefix - 12, 12);
+                uint frame = lsn + 150;
+                static byte Bcd(uint n) => (byte)((n / 10 << 4) | (n % 10));
+                header[0] = Bcd(frame / 4500);
+                header[1] = Bcd(frame / 75 % 60);
+                header[2] = Bcd(frame % 75);
+                header[3] = 2;
+                header[6] = header[10] = 8; // Data, duplicated XA subheader
+            }
+            return ReadSector(lsn, sector.Slice(prefix, 2048));
+        }
+
         int offsetInSector;
         if (_sectorSize == 2352)
         {

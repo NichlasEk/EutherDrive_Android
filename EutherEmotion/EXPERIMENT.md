@@ -1,0 +1,124 @@
+# EutherEmotion på Linux, 2026-12-11
+
+## Jämförbara körningar
+
+Utgångspunkt `58f5caa9`. Release, .NET 8, mjukvaru-GS och EE-tolk.
+Lokal amerikansk BIOS 0160a från 2001-04-27. Gradius V, SLUS_207.12,
+ISO med 2048 byte per sektor. Samma skivavbild i alla spelproven.
+
+| Prov | VU1 XGKICK | GS-primitiver | Bild vid stopp |
+|---|---:|---:|---|
+| Ursprunglig version, 2 miljarder instruktioner | 0 | 0 | svart |
+| Enbart ny GS-layout och pixelhantering, 2 miljarder | 0 | 0 | svart |
+| GS och CD-läsning, 600 miljoner | 884 | 112 | svart |
+| GS, CD, VU1 och VIF, 2 miljarder | 2 290 | 1 806 | svart |
+
+Skivläsaren placerade data tolv byte för tidigt vid läsning av 2340 byte.
+Efter korrigeringen gick spelet vidare från EE 0x0010E45C och satte PMODE
+till 0x8067. Mode 2 Form 1-huvudet är syntetiskt för 2048-avbilder.
+Ursprungliga XA-fält och paritetsdata saknas. EDC och ECC fylls med nollor.
+Råa 2352-avbilder använder fortfarande skivans egna data.
+
+BIOS-provet utan ISO gav samma bild efter 750 miljoner instruktioner fram till
+ändringen av gemensamma triangelkanter. SHA-256 för PPM var
+`5eacb038ff99693b35fb8345bb73432798fb555e69bec8245ff541e989194c32`.
+Körningarna överlappade delvis. Tiderna duger inte för en prestandajämförelse.
+
+## Reproduktion från EutherEmotion
+
+Sätt BIOS och ISO till lokala sökvägar. Testsviten är ett konsolprogram.
+
+```sh
+dotnet build -c Release
+dotnet run -c Release --no-build --project EutherEmotion.Tests
+dotnet run -c Release --no-build --project EutherEmotion.Headless -- --bios "$BIOS" --iso "$ISO" --no-jit --steps 2000000000 --dump-ppm /tmp/ee-game.ppm
+dotnet run -c Release --no-build --project EutherEmotion.Headless -- --bios "$BIOS" --no-jit --steps 750000000 --dump-ppm /tmp/ee-bios.ppm
+```
+
+## Referenskontroller
+
+En separat lokal kontroll jämförde 34 816 adresser i fem hela GS-sidor
+med [PCSX2:s block- och kolumntabeller](https://raw.githubusercontent.com/PCSX2/pcsx2/master/pcsx2/GS/GSTables.cpp).
+Samtliga stämde. Detta testar adressberäkning inom sidor.
+För övriga ändringar användes [ps2tek om VIF](https://israpps.github.io/ps2tek/),
+[format för CD-sektorer](https://psx-spx.consoledev.net/dev/ps1/cdr/cdromformat/)
+och [VU-instruktionstabeller](https://raw.githubusercontent.com/PCSX2/pcsx2/master/pcsx2/VUops.cpp).
+
+## Spårning av svart bild
+
+Med `--hotspots --steps 3200000000` före PRMODE-ändringen blev resultatet
+8 146 XGKICK, 38 245 qword data, 6 686 GS-primitiver och 364 FINISH.
+Ingen av VU1-körningarna nådde steggränsen. Slutbilden var svart.
+Profileringsläget delar upp körningen i mindre tidssteg och kan påverka
+fördelningen mellan EE och IOP.
+
+En separat spårning visade att spelet väljer PRMODECONT.AC=0 och PRMODE=0x58
+med PRIM=4. Den gamla renderaren tappade därmed texturering och blandning.
+De första två trianglarna hade dessutom felaktiga koordinater.
+
+## Första läsbara spelbilden
+
+PRMODECONT, ERCPR och MFP gav korrekta hörn i VU1-minnet.
+Ett spår vid överföringen till GIF visade två separata Y-värden
+(32468 och 33083) med Z-fältet 1572480. Vid ingången till GS hade bägge
+Y-värdena blivit 65152, samma som nedre 16 bitarna av Z-fältet.
+Trianglarna blev därmed platta. Att packa XYZF2 från de två 64-bitars
+halvorna gav läsbar text om minneskortskontroll vid 1 650 000 000 instruktioner.
+Det syntetiska XYZF-testet går även igenom med tidigare kod vid separat
+körning utan nivåindelad kompilering. Den bakomliggande orsaken till
+skillnaden i den långa körningen är inte fastställd.
+
+Den lokala skärmbilden ligger i `artifacts/ee-ps2/gradius-memory-check.png`
+under projektroten. Bilden ingår inte i Git.
+
+## Grafik och styrning efter ändringarna
+
+Vid två miljarder instruktioner innehöll bilden frågan om att fortsätta
+utan minneskort med No markerat. Samma antal XGKICK och GS-primitiver
+som i den svarta körningen före XYZF-ändringen, men 12 491 färgade ord
+i första bildbufferten. Se `artifacts/ee-ps2/gradius-2b.png`.
+Utan vänstertryck fick ett simulerat kryss på No spelet att kontrollera
+minneskortet igen.
+
+För att mata in knappar i headless används upprepade `--pad`. Tiderna
+räknas i EE-instruktioner från slutet av snabbstarten. Varje händelse
+ersätter hela knappläget. Prova följande argument med samma BIOS och ISO.
+
+```sh
+dotnet run -c Release --no-build --project EutherEmotion.Headless -- \
+  --bios "$BIOS" --iso "$ISO" --no-jit --steps 2600000000 \
+  --pad 2100000000 left --pad 2150000000 release \
+  --pad 2250000000 cross --pad 2300000000 release --dump-ppm /tmp/ee-pad.ppm
+```
+
+Första Linuxbygget av EutherDrive.UI gav 504 varningar och 0 fel.
+Det inkrementella slutbygget gav 0 fel och en NU1902-varning för SharpCompress 0.36.0.
+Med `dotnet build -c Release -p:N64LiveGpu=true` i EutherEmotion fick
+testerna, Headless och UI identisk EutherEmotion.Core.dll med SHA-256
+`720616a63817f876199df86fcdeff556e85e4baa096ead56964e2fda07c3218c`.
+28 av 28 tester gick igenom. UI-fönstret har inte provspelats i detta pass.
+
+Vänster flyttade markeringen från No till Yes. Kryss bekräftade valet.
+En separat provkörning med bilder var 200:e miljon instruktioner visade
+först Yes vid 2,2 miljarder och därefter Konami-loggan vid 2,6 miljarder.
+Vid 3,2 miljarder syntes fortfarande loggan. Dessa prov gäller simulerade
+knapptryck via SIO2. Ljud, fysisk kontroll, spelstart och realtid återstår.
+
+## Gemensamma triangelkanter
+
+Vid 2,6 miljarder instruktioner syntes ett rutnät över intoningen av
+Konami-loggan. Två trianglar kunde båda blanda in färg på samma kant.
+Den nya täckningsregeln ger den övre och vänstra kanten till en enda
+triangel och lämnar interpoleringsvikterna oförändrade.
+
+Omkörningen med samma knappsekvens och 2,6 miljarder instruktioner gav
+9 308 XGKICK och 8 416 primitiver i båda fallen. Rutnätet försvann.
+Lokala jämförelsebilder finns i `artifacts/ee-ps2/gradius-grid.png` och
+`artifacts/ee-ps2/gradius-logo.png`. Slutbildens PPM har SHA-256
+`6f591e56a28a4c30982b70ecbedc73ccbf8e2aa3db082e539a889100f0b1e9a4`.
+
+Slutligt BIOS-prov vid 750 miljoner instruktioner gav 393 147 primitiver
+och samma EE- och IOP-adresser som tidigare. Kantändringen påverkade
+12 292 av 286 720 pixlar. Texten är fortfarande läsbar och tidigare
+linjer i bakgrunden har försvunnit. Slutbildens SHA-256 för PPM var
+`f8f1b419025caee2e5d397ce561180f909253b26b845d047b971afe3b8784ab6`.
