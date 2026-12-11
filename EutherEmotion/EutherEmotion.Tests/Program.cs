@@ -211,6 +211,53 @@ internal static unsafe class Program
             AssertEq(drive.Read8(0x18), value, "Fixed RTC reply");
     }
 
+    private static void TestGsBands()
+    {
+        using var serial = new Core.Video.SoftwareGsRenderer();
+        using var queued = new Core.Video.SoftwareGsRenderer(threaded: true);
+        // Include texture feedback, wrapped frame pages, narrow strides and
+        // overlapping depth. These must preserve the original pixel order.
+        foreach (var (frame, width, depth, texture, split) in new[]
+        {
+            (0, 10, 160, 0x3000, true), (0, 10, 160, 0, false),
+            (510, 10, 160, 0x3000, false), (0, 2, 160, 0x3000, false),
+            (0, 10, 0, 0x3000, false), (0, 10, 160, 160 * 32, false),
+            (0, 10, 160, 0x3FFF, false)
+        })
+        {
+            foreach (var gs in new[] { serial, queued })
+            {
+                gs.Reset();
+                new Random(322).NextBytes(gs.Vram);
+                gs.WriteInternalRegister(0x4C, (uint)(frame | (width << 16)));
+                gs.WriteInternalRegister(0x4E, (uint)(depth | (10 << 24)));
+                gs.WriteInternalRegister(0x47, 0x3000D);
+                gs.WriteInternalRegister(0x06, (uint)texture | (4ul << 14) |
+                    (8ul << 26) | (8ul << 30) | (1ul << 34));
+                gs.WriteInternalRegister(0x40, (240ul << 16) | (3ul << 32) | (222ul << 48));
+                gs.WriteInternalRegister(0, 0x153); // Triangle, UV, texture, blending
+                for (int n = 0; n < 4; n++)
+                {
+                    if (n == 2) gs.WriteInternalRegister(0x42, 0x48);
+                    gs.WriteInternalRegister(1, (uint)(0x40808080 + n * 37));
+                    void V(int x, int y)
+                    {
+                        gs.WriteInternalRegister(3, (uint)((x << 4) | ((255 - y) << 20)));
+                        gs.WriteInternalRegister(5, (uint)((x << 4) | (y << 20)) | ((ulong)(uint)(n + y) << 32));
+                    }
+                    V(5, 0);
+                    V(255, n);
+                    V(n, 255);
+                }
+                // A transfer must see the completed triangles.
+                Upload(gs, 0, 14, 14, 1, 0x78563412);
+            }
+            Assert(queued.Vram.SequenceEqual(serial.Vram), $"Band order for FB {frame}, Z {depth}, TEX {texture}");
+            AssertEq(queued.ParallelBatchCount, split && Environment.ProcessorCount >= 4 ? 2L : 0L,
+                "Only disjoint surfaces render in parallel");
+        }
+    }
+
     private static void TestGsQueue()
     {
         using var serial = new Core.Video.SoftwareGsRenderer();
@@ -682,6 +729,7 @@ internal static unsafe class Program
         Run("GIF packed green and blue lanes in both GS modes", TestPackedChannels);
         Run("GS incremental edges and exact color division", TestTriangleColor);
         Run("CDVD fixed RTC and BCD output", TestFixedRtc);
+        Run("GS parallel bands, order and alias fallback", TestGsBands);
         Run("GS threaded command ordering, IRQ, reset and shutdown", TestGsQueue);
         Run("GS depth blocks and alias fallback", TestGsDepthBlocks);
         Run("GS source alpha matches channel arithmetic", TestGsBlend);
@@ -720,6 +768,9 @@ internal static unsafe class Program
         Run("SPU2 final ADPCM block and audio history", TestSpuHistory);
         Run("SPU2 48-voice PS-ADPCM decoder & stereo mixer", TestSpu2Adpcm);
         Run("SIO2 DualShock 2 Port 0 controller protocol", TestDualShock2Sio2);
+        Run("EE JIT partial slices, trace and code changes", TestJitSlices);
+        Run("EE JIT store loop and code alias", TestJitStoreLoop);
+        Run("EE JIT store and page boundary", TestJitStoreBoundary);
         Run("EE IL-JIT Dynarec equivalence vs Interpreter", TestEeJitEquivalence);
         Run("EE IL-JIT fastmem LB/LBU/LH/LHU/LW/SW/LD/SD & MOVZ/MOVN", TestEeJitFastmemAndOps);
         Run("ElfLoader + End-to-End ELF Execution", TestElfEndToEnd);
@@ -1260,6 +1311,98 @@ internal static unsafe class Program
         AssertEq(sio2.Read32(0x1F80_8264u), (uint)(0xFF & ~(1 << 6)), "DS2 Cross pressed");
     }
 
+    private static void TestJitSlices()
+    {
+        using var ps2 = new Ps2System();
+        const uint entry = 0x100000;
+        var cpu = ps2.Ee;
+        var reference = new EeInterpreter(ps2.Bus);
+        ps2.Bus.Write32(entry, EncodeI(9, 8, 8, 1));
+        ps2.Bus.Write32(entry + 4, EncodeI(5, 8, 9, -2));
+        ps2.Bus.Write32(entry + 8, EncodeI(9, 10, 10, -5));
+        cpu.Reset(entry);
+        cpu.State.WriteGprS32(9, 1000000);
+        cpu.State.Cop0[Cop0Reg.Count] = 0xFFFFFF80;
+        void Compare(int count)
+        {
+            reference.State = cpu.State;
+            for (int i = 0; i < count; i++) reference.Step();
+            AssertEq(ps2.Jit.RunBlock(count), count, "Exact JIT budget");
+            EeState actual = cpu.State, expected = reference.State;
+            Assert(new ReadOnlySpan<byte>(&actual, sizeof(EeState)).SequenceEqual(
+                new ReadOnlySpan<byte>(&expected, sizeof(EeState))), $"JIT state for {count} instructions");
+        }
+
+        for (int i = 0; i < 31; i++) Compare(9);
+        AssertEq(ps2.Jit.CompiledBlockCount, 0, "Cold loop");
+        Compare(9);
+        AssertEq(ps2.Jit.CompiledBlockCount, 1, "Hot loop");
+        for (int i = 1; i <= 257; i++) Compare(i);
+        Assert(ps2.Jit.CompiledInstructions > 30000, "Compiled iterations after partial slices");
+        int traced = 0;
+        cpu.TraceHook = (_, _) => traced++;
+        Compare(9);
+        cpu.TraceHook = null;
+        AssertEq(traced, 9, "Hot code remains traceable");
+        while (cpu.State.Pc != entry) Compare(1);
+        ps2.Bus.Write32(entry + 8, EncodeI(9, 10, 10, 7));
+        Compare(30);
+        AssertEq(ps2.Jit.CompiledBlockCount, 0, "Modified delay slot invalidates loop");
+        cpu.State.WriteGprS32(9, cpu.State.ReadGprS32(8) + 99);
+        for (int i = 0; i < 33; i++) Compare(9);
+        AssertEq(cpu.State.Pc, entry + 12, "Loop exit");
+        ps2.Reset();
+        AssertEq(ps2.Jit.CompiledInstructions, 0L, "Reset JIT statistics");
+    }
+
+    private static void TestJitStoreLoop()
+    {
+        using var ps2 = new Ps2System();
+        const uint entry = 0x100000;
+        ps2.Bus.Write32(entry, EncodeI(0x2B, 10, 11, 0)); // SW
+        ps2.Bus.Write32(entry + 4, EncodeI(9, 8, 8, 1));
+        ps2.Bus.Write32(entry + 8, EncodeI(5, 8, 9, -3));
+        ps2.Bus.Write32(entry + 12, 0);
+        ps2.Ee.Reset(entry);
+        ref var state = ref ps2.Ee.State;
+        state.WriteGprU64(9, 100000);
+        state.WriteGprU64(10, 0x200000);
+        state.WriteGprU64(11, EncodeI(9, 8, 8, 7));
+        for (int i = 0; i < 32; i++) ps2.Jit.RunBlock(8);
+        AssertEq(ps2.Jit.CompiledInstructions, 8L, "Compiled loop with independent stores");
+        AssertEq(ps2.Bus.Read32(0x200000), state.ReadGprU32(11), "Compiled store data");
+        AssertEq(state.ReadGprS32(8), 64, "Loop iterations");
+
+        // Write the next instruction through a KSEG0 alias of the code page.
+        state.WriteGprU64(10, 0x80100004);
+        AssertEq(ps2.Jit.RunBlock(8), 8, "Store exit and interpreter tail");
+        AssertEq(ps2.Jit.CompiledInstructions, 9L, "Exit immediately after aliased store");
+        AssertEq(state.ReadGprS32(8), 78, "Both iterations see the modified ADDIU");
+        AssertEq(state.Pc, entry, "Branch after changed code");
+        AssertEq(state.InstructionsExecuted, 264ul, "No double counting on store exit");
+    }
+
+    private static void TestJitStoreBoundary()
+    {
+        using var ps2 = new Ps2System();
+        const uint pc = 0x100FF0;
+        for (uint offset = 0; offset < 12; offset += 4)
+            ps2.Bus.Write32(pc + offset, EncodeI(9, 8, 8, 1));
+        ps2.Bus.Write32(pc + 12, EncodeI(0x2B, 10, 11, 0));
+        for (int n = 0; n < 36; n++)
+        {
+            ps2.Ee.Reset(pc);
+            ps2.Ee.State.WriteGprU64(10, pc + 16);
+            ps2.Ee.State.WriteGprU64(11, EncodeI(9, 0, 12, (short)n));
+            AssertEq(ps2.Jit.RunBlock(5), 5, "Store followed by new code");
+            AssertEq(ps2.Ee.State.ReadGprS32(12), n, "Fetch changed instruction on next page");
+        }
+        Assert(ps2.Jit.CompiledInstructions > 0, "Executed compiled store");
+        ps2.Ee.Reset(pc);
+        AssertEq(ps2.Jit.RunBlock(1), 1, "Short straight-line budget");
+        AssertEq(ps2.Ee.State.ReadGprS32(8), 1, "No extra instructions");
+    }
+
     private static void TestEeJitEquivalence()
     {
         uint RunLoop(bool useJit, out uint sum, out ulong instrs)
@@ -1313,7 +1456,12 @@ internal static unsafe class Program
 
             ps2.Ee.Reset(entry);
             ps2.Ee.HleSyscallHandler = _ => { ps2.Ee.State.Halted = 1; return true; };
-            ps2.RunInstructions(64);
+            for (int i = 0; i < (useJit ? 32 : 1); i++)
+            {
+                ps2.Ee.Reset(entry);
+                ps2.RunInstructions(64);
+            }
+            if (useJit) Assert(ps2.Jit.CompiledInstructions >= 7, "Fastmem ran compiled");
 
             AssertEq(ps2.Bus.Read64(data + 16), 0x11223344_8090A0F0ul, $"SD roundtrip (jit={useJit})");
             return (

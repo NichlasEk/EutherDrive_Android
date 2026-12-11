@@ -62,7 +62,7 @@ public sealed unsafe class EeInterpreter
         return executed;
     }
 
-    private bool TryRunIdleLoop(int budget)
+    internal bool TryRunIdleLoop(int budget)
     {
         // The last branch target is a hint only. Revalidate the entire loop on
         // every slice, including the delay slot, to observe DMA and code edits.

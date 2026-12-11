@@ -425,3 +425,90 @@ Alla 48 tester passerade även i separata körningar med
 `DOTNET_EnableHWIntrinsic=0` respektive `1`. Nya tester jämför
 triangeltäckning med kanttester per pixel, Z32 med heltalsdivision,
 palettfärger med skalär modulering och bildutläsning över VRAM-gränsen.
+
+## 2026-12-11 – Adaptiv EE-JIT och parallella bildrader
+
+### JIT och schemaläggning
+
+Den gamla kompilatorn kunde köra ett helt block även om bara en
+instruktion återstod i tidssteget. Nu får båda körlägena högst 256
+instruktioner per steg. Tolken tar korta rester, spårning och kalla
+block. JIT kompilerar först efter 32 observationer vid en blockingång.
+En tabell med 16 384 räknare begränsar minnet för observationer. Högst
+8 192 kompilerade block sparas per system.
+
+Varje kompilerat block ryms på en sida. Vid återanvändning jämförs
+alla instruktionsord med den aktuella minnesmappningen. Det gör att
+CACHE kan behålla oförändrad kod. Loopar med skrivningar lämnar den
+kompilerade koden direkt efter en skrivning till samma fysiska sida,
+MMIO eller en möjlig sidgräns. Testet för kodändring skriver om nästa
+instruktion genom ett KSEG0-alias. Andra tester jämför hela EE-tillståndet
+efter 1–257 instruktioner inklusive övergångar i hoppens delay slots.
+
+### Försök med Gradius V
+
+Jag körde 12 miljarder instruktioner med samma knappsekvens, klocka
+och bilder som tidigare. Använd `--fixed-rtc 2026-12-11T22:33:40` och
+`--threaded-gs`. Utelämna `--no-jit` för att testa kompilatorn.
+
+| Variant | Sekunder | Instruktioner i kompilerad kod |
+|---|---:|---:|
+| Föregående version e1084edc med tolk | 67,96 | 0 |
+| Adaptiv JIT som tömde cachen vid CACHE | 146,66 | 30 214 859 |
+| JIT med kontroll av instruktionsord | 59,44 | 30 508 232 |
+| Även loopar med kontrollerade skrivningar | 57,45 | 126 443 513 |
+
+Under fem sekunder av det långsamma försöket låg cirka 48 % av
+perf-proverna i libclrjit.so. Slutprovet genererade 1 439 kodblock,
+ritade 10 291 grupper parallellt och nådde 894 032 XGKICK och
+2 719 582 GS-primitiver med Halted=0. Alla åtta PPM-filer matchade
+e1084edc bytevis i samtliga JIT-försök. Majoriteten av instruktionerna
+hanteras fortfarande av tolken och dess genväg för vänteloopar.
+
+### Parallell ritning
+
+Med trådad GS och minst fyra logiska processorer samlas upp till 128
+trianglar med samma ritläge. Vid minst 16 384 uppskattade pixlar och
+32 rader kan upp till fyra trådar rita band om 16 rader. Varje band
+behåller ritordningen. Alla band slutförs före nästa ändring av ritläget
+eller överföring. Om färg, djup eller textur kan dela minne, eller om
+en yta kan slå runt i VRAM, ritar GS trianglarna i följd.
+
+I adaptertestet med tolk tog separat uppdelning av enskilda stora
+trianglar 102,51 s till bildruta 2 500. Grupperade trianglar tog
+97,05 s. Största vinsten var vid spelarvalet. De sista 500 bildrutorna
+tog 25,13 s med grupper, mot 24,60 s i förra versionen. Försöket
+visar ingen säker vinst för enbart parallell ritning under själva spelet.
+
+### Slutkontroll
+
+Jag upprepade det förlängda bantestet till 16 miljarder instruktioner
+med trådad GS, fast klocka och samma knappsekvens i båda lägena.
+JIT tog 123,27 s och tolken 126,52 s. Alla tio kontrollbilder från
+7 till 16 miljarder var bytevis identiska. Bilden vid 14 miljarder
+visade 720 poäng. Båda körningarna slutade med 2 350 283 XGKICK,
+9 734 825 GS-primitiver, 24 031 parallella grupper och Halted=0.
+Långtestet omfattar en större andel spel än provet till 12 miljarder.
+
+Adaptertestet med slutbygget kördes samtidigt som långtesten. Det tog
+97,04 s totalt och 26,21 s för bildruta 2 001–2 500. I den delen stod
+DrawRows för cirka 58 % av CPU-proverna över alla trådar. Mätningen
+inkluderar arbete som körs samtidigt på olika kärnor. Den andelen anger
+därför inte hur stor del av väggtiden som kan sparas.
+
+Ps2Adapter aktiverar nu JIT på värdar med dynamisk kompilering utanför
+Android. Jag verifierade att `EUTHERDRIVE_PS2_DISABLE_JIT=1` aktiverar
+tolken i samma bygge. UI, headless och adapterprovet använde identiska
+EutherEmotion.Core.dll. En ren export av EutherEmotion byggde utan
+varningar och klarade 52 av 52 tester. Alla 52 passerade även med
+`DOTNET_PROCESSOR_COUNT=2 DOTNET_EnableHWIntrinsic=0`. UI-projektet
+byggde med 504 varningar och 0 fel. Testet körde adaptern utan att
+öppna ett UI-fönster. Android och fysisk handkontroll återstår.
+
+En separat upprepning med perf avslutades med signal 15 efter 2 300
+bildrutor. Vid nästa försök, utan perf och utan parallella långtester,
+tog 2 500 bildrutor 91,02 s. De sista 500 tog 22,99 s, cirka 21,7
+emulerade bildrutor/s. I båda fullständiga slutproven matchade alla
+25 BGRA-bilder och ljudmätvärdena e1084edc. Referensen på 102,28 s
+totalt och 24,60 s på banan kördes med perf. Skillnader i profilering
+och samtidig CPU-belastning gör att tiderna bör ses som ungefärliga.

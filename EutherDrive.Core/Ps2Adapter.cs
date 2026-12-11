@@ -1,3 +1,4 @@
+using System.Runtime.CompilerServices;
 using EutherEmotion.Core;
 using EutherEmotion.Core.Video;
 
@@ -9,7 +10,11 @@ namespace EutherDrive.Core;
 /// </summary>
 public sealed class Ps2Adapter : IEmulatorCore, IDisposable
 {
-    private readonly Ps2System _system = new(new SoftwareGsRenderer(threaded: true)) { UseJit = false };
+    private readonly Ps2System _system = new(new SoftwareGsRenderer(threaded: true))
+    {
+        UseJit = RuntimeFeature.IsDynamicCodeCompiled && !OperatingSystem.IsAndroid() &&
+            Environment.GetEnvironmentVariable("EUTHERDRIVE_PS2_DISABLE_JIT") != "1"
+    };
     private readonly object _frameLock = new();
     private string? _loadedPath;
     private bool _disposed;

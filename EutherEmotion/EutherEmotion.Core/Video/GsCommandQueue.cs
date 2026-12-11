@@ -15,14 +15,16 @@ internal sealed class GsCommandQueue : IDisposable
     private readonly Batch[] _ring = [new(), new(), new(), new(), new(), new(), new(), new()];
     private readonly Thread _worker;
     private readonly Action<byte, ulong> _draw;
+    private readonly Action _finishBatch;
     private Batch _current;
     private int _read, _write, _pending;
     private bool _stop;
     private ExceptionDispatchInfo? _fault;
 
-    public GsCommandQueue(Action<byte, ulong> draw)
+    public GsCommandQueue(Action<byte, ulong> draw, Action finishBatch)
     {
         _draw = draw;
+        _finishBatch = finishBatch;
         _current = _ring[0];
         _worker = new Thread(Render) { IsBackground = true, Name = "PS2 Software GS" };
         _worker.Start();
@@ -83,6 +85,7 @@ internal sealed class GsCommandQueue : IDisposable
                     var (reg, value) = batch.Commands[i];
                     _draw(reg, value);
                 }
+                _finishBatch();
 
                 lock (_ring)
                 {

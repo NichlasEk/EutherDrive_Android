@@ -12,11 +12,18 @@ namespace EutherEmotion.Core.Cpu;
 /// </summary>
 public sealed unsafe class EeJit
 {
-    private delegate int CompiledBlockDelegate(EeState* state, EeBus bus, int budget);
+    private delegate int CompiledBlockDelegate(EeState* state, EeBus bus, int budget, byte* codePage);
 
     private readonly EeInterpreter _interpreter;
     private readonly EeBus _bus;
-    private readonly Dictionary<uint, CompiledBlockDelegate> _cache = new(8192);
+    private sealed record Block(uint[] Code, CompiledBlockDelegate Execute);
+    private readonly Dictionary<uint, Block> _cache = new();
+    private const int Warmup = 32;
+    private readonly (uint Pc, int Hits)[] _samples = new (uint, int)[16384];
+    public int BlocksGenerated { get; private set; }
+    public long CompiledInstructions { get; private set; }
+
+    private static readonly int BranchTargetOffset = (int)Marshal.OffsetOf<EeState>(nameof(EeState.BranchTarget));
 
     private static readonly int GprOffset = (int)Marshal.OffsetOf<EeState>(nameof(EeState.Gpr));
     private static readonly int LoOffset = (int)Marshal.OffsetOf<EeState>(nameof(EeState.Lo));
@@ -45,59 +52,115 @@ public sealed unsafe class EeJit
 
     public void InvalidateAll() => _cache.Clear();
 
-    public int RunBlock(int maxInstructions)
+    internal void Reset()
     {
-        int total = 0;
-        ref EeState state = ref _interpreter.State;
-
-        while (total < maxInstructions && state.Halted == 0)
-        {
-            if (state.BranchPending != 0 || _interpreter.TraceHook != null)
-            {
-                _interpreter.Step();
-                total++;
-                continue;
-            }
-
-            uint pc = state.Pc;
-            if (!_cache.TryGetValue(pc, out var block))
-            {
-                block = CompileBlock(pc);
-                _cache[pc] = block;
-            }
-
-            int ran;
-            fixed (EeState* statePtr = &state)
-            {
-                ran = block(statePtr, _bus, maxInstructions - total);
-            }
-
-            if (ran > 0)
-            {
-                total += ran;
-            }
-            else
-            {
-                _interpreter.Step();
-                total++;
-            }
-        }
-
-        return total;
+        InvalidateAll();
+        CompiledInstructions = 0;
+        BlocksGenerated = 0;
+        Array.Clear(_samples);
     }
 
-    private CompiledBlockDelegate CompileBlock(uint startPc)
+    public int RunBlock(int maxInstructions)
+    {
+        ref EeState state = ref _interpreter.State;
+        if (maxInstructions <= 0 || state.Halted != 0) return 0;
+        if (_interpreter.TraceHook != null || !System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported)
+            return _interpreter.RunBlock(maxInstructions);
+
+        if (maxInstructions >= 32 && _interpreter.TryRunIdleLoop(maxInstructions))
+            return maxInstructions;
+
+        // A slice may start midway through a hot loop, including its delay
+        // slot. Finish that iteration normally before entering compiled code.
+        int prefix = 0;
+        uint target = state.BranchTarget;
+        uint distance = state.Pc - target;
+        if (distance is > 0 and <= 256 && _cache.TryGetValue(target, out var loop) &&
+            distance < loop.Code.Length * 4 && (loop.Code[^2] >> 26) is 4 or 5)
+        {
+            int limit = Math.Min(maxInstructions, loop.Code.Length - (int)(distance >> 2));
+            prefix = _interpreter.RunBlock(limit);
+        }
+
+        int total = prefix;
+        while (total < maxInstructions && state.Halted == 0 && state.BranchPending == 0 &&
+               _interpreter.TraceHook == null)
+        {
+            // Sample block entries, not individual instructions. A cold PC
+            // costs one counter lookup for the entire interpreter slice.
+            uint pc = state.Pc;
+            ref var sample = ref _samples[(pc >> 2) & (uint)(_samples.Length - 1)];
+            if (sample.Pc != pc) sample = (pc, 0);
+            if (sample.Hits < Warmup && ++sample.Hits < Warmup) break;
+            if ((pc & 3) != 0) break;
+            byte* page = _bus.Memory.ReadPages[pc >> EeMemory.PageShift];
+            if (page == null) break;
+            int offset = (int)pc & EeMemory.PageMask;
+            var words = new ReadOnlySpan<uint>(page + offset, (EeMemory.PageSize - offset) / 4);
+
+            if (!_cache.TryGetValue(pc, out var block))
+            {
+                if (_cache.Count >= 8192) break;
+                int count = BlockLength(words);
+                if (count == 0)
+                {
+                    sample.Hits = 0;
+                    break;
+                }
+                var code = words[..count].ToArray();
+                block = new Block(code, CompileBlock(pc, code));
+                _cache.Add(pc, block);
+                BlocksGenerated++;
+            }
+            else if (!words[..block.Code.Length].SequenceEqual(block.Code))
+            {
+                // A DMA transfer, mapping change or code write can replace
+                // this block without a guest CACHE instruction.
+                _cache.Remove(pc);
+                sample.Hits = 0;
+                break;
+            }
+
+            int remaining = maxInstructions - total;
+            if (remaining < block.Code.Length) break;
+            fixed (EeState* ptr = &state)
+                total += block.Execute(ptr, _bus, remaining, page);
+        }
+        CompiledInstructions += total - prefix;
+        return total + _interpreter.RunBlock(maxInstructions - total);
+    }
+
+    private static bool IsStore(uint instr) => (instr >> 26) is 0x28 or 0x29 or 0x2B or 0x3F;
+
+    private static int BlockLength(ReadOnlySpan<uint> words)
+    {
+        int n = 0, firstStore = 0;
+        while (n < Math.Min(64, words.Length))
+        {
+            uint instr = words[n];
+            if (n > 0 && (instr >> 26) is 4 or 5 && (short)instr == -n - 1 &&
+                n + 1 < words.Length && CanCompileStraightLine(words[n + 1]) && !IsStore(words[n + 1]))
+                return n + 2;
+            if (!CanCompileStraightLine(instr)) break;
+            n++;
+            if (firstStore == 0 && IsStore(instr)) firstStore = n;
+        }
+        // Only a loop is worth emitting guards for intermediate stores.
+        if (firstStore != 0) n = firstStore;
+        return n >= 4 ? n : 0;
+    }
+
+    private CompiledBlockDelegate CompileBlock(uint startPc, uint[] code)
     {
         var dm = new DynamicMethod(
             $"ee_blk_{startPc:X8}",
             typeof(int),
-            [typeof(EeState*), typeof(EeBus), typeof(int)],
+            [typeof(EeState*), typeof(EeBus), typeof(int), typeof(byte*)],
             typeof(EeJit).Module,
             skipVisibility: true);
 
         ILGenerator il = dm.GetILGenerator();
 
-        const int maxBlockLen = 64;
         int count = 0;
         uint pc = startPc;
 
@@ -111,85 +174,65 @@ public sealed unsafe class EeJit
         il.Emit(OpCodes.Stloc, executedLocal);
         il.MarkLabel(loopStart);
 
-        bool emittedSelfLoop = false;
-
-        while (count < maxBlockLen)
+        // BlockLength has already validated the full sequence. Only a
+        // terminal self-branch and its delay slot require special handling.
+        bool loop = (code[^2] >> 26) is 4 or 5;
+        int body = loop ? code.Length - 2 : code.Length;
+        for (; count < body; count++, pc += 4)
         {
-            uint instr = _bus.Read32(pc);
-            uint op = instr >> 26;
-
-            // Self-loop optimization for tight BNE (0x05) / BEQ (0x04) loops
-            if ((op == 0x04 || op == 0x05) && count > 0)
-            {
-                short simm = (short)(instr & 0xFFFF);
-                uint target = (uint)(pc + 4 + (simm << 2));
-                if (target == startPc)
-                {
-                    uint delayInstr = _bus.Read32(pc + 4);
-                    if (CanCompileStraightLine(delayInstr))
-                    {
-                        int rs = (int)((instr >> 21) & 0x1F);
-                        int rt = (int)((instr >> 16) & 0x1F);
-
-                        LocalBuilder takenLocal = il.DeclareLocal(typeof(bool));
-                        EmitLoadGprU64(il, rs);
-                        EmitLoadGprU64(il, rt);
-                        il.Emit(OpCodes.Ceq);
-                        if (op == 0x05)
-                        {
-                            il.Emit(OpCodes.Ldc_I4_0);
-                            il.Emit(OpCodes.Ceq);
-                        }
-                        il.Emit(OpCodes.Stloc, takenLocal);
-
-                        EmitInstruction(il, delayInstr, addrLocal, pageLocal);
-                        int iterInstrs = count + 2;
-
-                        il.Emit(OpCodes.Ldloc, executedLocal);
-                        il.Emit(OpCodes.Ldc_I4, iterInstrs);
-                        il.Emit(OpCodes.Add);
-                        il.Emit(OpCodes.Stloc, executedLocal);
-
-                        Label notTakenLabel = il.DefineLabel();
-                        il.Emit(OpCodes.Ldloc, takenLocal);
-                        il.Emit(OpCodes.Brfalse, notTakenLabel);
-
-                        il.Emit(OpCodes.Ldloc, executedLocal);
-                        il.Emit(OpCodes.Ldc_I4, iterInstrs);
-                        il.Emit(OpCodes.Add);
-                        il.Emit(OpCodes.Ldarg_2);
-                        il.Emit(OpCodes.Ble, loopStart);
-
-                        EmitSetPcAndCounters(il, startPc, executedLocal);
-                        il.Emit(OpCodes.Br, exitLabel);
-
-                        il.MarkLabel(notTakenLabel);
-                        EmitSetPcAndCounters(il, pc + 8, executedLocal);
-                        il.Emit(OpCodes.Br, exitLabel);
-
-                        emittedSelfLoop = true;
-                        break;
-                    }
-                }
-            }
-
-            if (!CanCompileStraightLine(instr))
-                break;
-
-            EmitInstruction(il, instr, addrLocal, pageLocal);
-            count++;
-            pc += 4;
+            EmitInstruction(il, code[count], addrLocal, pageLocal);
+            if (loop && IsStore(code[count]))
+                EmitStoreGuard(il, pc + 4, count + 1, executedLocal, addrLocal, pageLocal, exitLabel);
         }
 
-        if (!emittedSelfLoop)
+        if (loop)
         {
-            if (count == 0)
+            uint instr = code[^2];
+            uint op = instr >> 26;
+            uint delayInstr = code[^1];
+            int rs = (int)((instr >> 21) & 0x1F);
+            int rt = (int)((instr >> 16) & 0x1F);
+
+            LocalBuilder takenLocal = il.DeclareLocal(typeof(bool));
+            EmitLoadGprU64(il, rs);
+            EmitLoadGprU64(il, rt);
+            il.Emit(OpCodes.Ceq);
+            if (op == 0x05)
             {
                 il.Emit(OpCodes.Ldc_I4_0);
-                il.Emit(OpCodes.Ret);
-                return dm.CreateDelegate<CompiledBlockDelegate>();
+                il.Emit(OpCodes.Ceq);
             }
+            il.Emit(OpCodes.Stloc, takenLocal);
 
+            EmitInstruction(il, delayInstr, addrLocal, pageLocal);
+            int iterInstrs = count + 2;
+
+            il.Emit(OpCodes.Ldloc, executedLocal);
+            il.Emit(OpCodes.Ldc_I4, iterInstrs);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Stloc, executedLocal);
+
+            Label notTakenLabel = il.DefineLabel();
+            il.Emit(OpCodes.Ldloc, takenLocal);
+            il.Emit(OpCodes.Brfalse, notTakenLabel);
+            EmitFieldAddr(il, BranchTargetOffset);
+            il.Emit(OpCodes.Ldc_I4, unchecked((int)startPc));
+            il.Emit(OpCodes.Stind_I4);
+
+            il.Emit(OpCodes.Ldloc, executedLocal);
+            il.Emit(OpCodes.Ldc_I4, iterInstrs);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Ldarg_2);
+            il.Emit(OpCodes.Ble, loopStart);
+
+            EmitSetPcAndCounters(il, startPc, executedLocal);
+            il.Emit(OpCodes.Br, exitLabel);
+
+            il.MarkLabel(notTakenLabel);
+            EmitSetPcAndCounters(il, pc + 8, executedLocal);
+        }
+        else
+        {
             il.Emit(OpCodes.Ldc_I4, count);
             il.Emit(OpCodes.Stloc, executedLocal);
             EmitSetPcAndCounters(il, pc, executedLocal);
@@ -200,6 +243,34 @@ public sealed unsafe class EeJit
         il.Emit(OpCodes.Ret);
 
         return dm.CreateDelegate<CompiledBlockDelegate>();
+    }
+
+    // A mapped store to another physical page cannot change this single-page
+    // loop. Re-fetch the next instruction after MMIO, a possible page crossing
+    // or a store through any virtual alias of the code page.
+    private static void EmitStoreGuard(ILGenerator il, uint nextPc, int completed,
+        LocalBuilder executed, LocalBuilder addr, LocalBuilder page, Label exit)
+    {
+        Label stop = il.DefineLabel(), resume = il.DefineLabel();
+        il.Emit(OpCodes.Ldloc, page);
+        il.Emit(OpCodes.Brfalse, stop);
+        il.Emit(OpCodes.Ldloc, page);
+        il.Emit(OpCodes.Ldarg_3);
+        il.Emit(OpCodes.Beq, stop);
+        il.Emit(OpCodes.Ldloc, addr);
+        il.Emit(OpCodes.Ldc_I4, EeMemory.PageMask);
+        il.Emit(OpCodes.And);
+        il.Emit(OpCodes.Ldc_I4, EeMemory.PageSize - 8);
+        il.Emit(OpCodes.Ble, resume);
+
+        il.MarkLabel(stop);
+        il.Emit(OpCodes.Ldloc, executed);
+        il.Emit(OpCodes.Ldc_I4, completed);
+        il.Emit(OpCodes.Add);
+        il.Emit(OpCodes.Stloc, executed);
+        EmitSetPcAndCounters(il, nextPc, executed);
+        il.Emit(OpCodes.Br, exit);
+        il.MarkLabel(resume);
     }
 
     private static bool CanCompileStraightLine(uint instr)

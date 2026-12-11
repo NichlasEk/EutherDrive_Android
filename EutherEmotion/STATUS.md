@@ -2,7 +2,7 @@
 
 **Senast uppdaterad:** 2026-12-11  
 **Branch:** `main`  
-**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **48/48** enhetstester gröna.
+**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **52/52** enhetstester gröna.
 
 ---
 
@@ -10,7 +10,7 @@
 
 - **PS2 BIOS (`ps2-0160a-20010427.bin`):** Bootar hela Sony-kerneln, initierar 32 MB RDRAM, TLB/KSEG3, IOP, SIF, SPU2, CDVD och startar `OSDSYS` med **ren, korrekt 4:3-bild live i `EutherDrive.UI`** ("Sony Computer Entertainment" + glödande ljuspunkter med korrekt interlace-scanout och `ALPHA_1/2`-blending).
 - **Gradius V (SLUS_207.12)** visar minneskortsdialogen i 640×448 med EE-tolken. Med skriptad handkontroll går det att passera titelskärmen, huvudmenyn och spelarvalet. Första banan visar nu skeppet, fiender och en rullande bakgrund. Skriptad styrning flyttar skeppet och långtestet når 720 poäng. Spelet går fortfarande långsammare än realtid. Testet använder en ISO med 2048 byte per sektor och amerikansk BIOS 0160a från 2001-04-27. Se [körprotokollet](EXPERIMENT.md) för begränsningar och reproduktion.
-- **Prestanda i Gradius V** med separat GS-tråd på Linux x64 nådde cirka 60 % av realtid i headless-provet inklusive uppstart och menyer. I Ps2Adapter tog 500 bildrutor på första banan 24,60 s mot tidigare 29,84 s, cirka 20,3 emulerade bildrutor/s. Alla 25 kontrollbilder matchade. Se [mätningarna](EXPERIMENT.md).
+- **Prestanda i Gradius V** med adaptiv JIT och trådad mjukvaru-GS på Linux x64 nådde cirka 71 % av realtid över 12 miljarder instruktioner inklusive uppstart och menyer. I ett separat adapterprov tog de sista 500 bildrutorna på första banan 22,99 s, cirka 21,7 emulerade bildrutor/s. Se [mätningarna](EXPERIMENT.md).
 - **EutherDrive-integration:** `Ps2Adapter` är kopplad i `EutherDrive.Core` och `EutherDrive.UI` med stöd för `.elf`, `.iso` (med automatisk BIOS-detektering) och 4 MB PS2 BIOS `.bin`.
 
 ---
@@ -20,7 +20,7 @@
 | Komponent | Status | Nyckelfiler |
 |---|---|---|
 | **EE CPU (R5900 Interpreter)** | Fungerande | `EutherEmotion.Core/Cpu/EeInterpreter.cs`, `EeState.cs` — 32/64-bit MIPS, 128-bit `LQ`/`SQ`, MMI SIMD inklusive QFSRV och PPACB, `MULT`/`MADD`/`MULT1`/`DIV1`/`PLZCW`, COP0 (`TLBWI`/`TLBWR`/`TLBR`/`TLBP`, dedikerad Interrupt-vektor `0x8000_0200`, `ERET`), COP1 FPU. |
-| **EE IL-JIT (Dynarec)** | Grund klar (616 MIPS på tät loop) | `EutherEmotion.Core/Cpu/EeJit.cs` — `DynamicMethod` med inlinad 4 KB fastmem page-table. Avstängd som default i `Ps2Adapter` tills hot-block-tröskel införs (undviker kall kompileringskostnad under boot). |
+| **EE IL-JIT (Dynarec)** | Adaptiv | Efter 32 observationer kan återkommande block kompileras. Koden valideras mot minnet vid varje anrop. Ps2Adapter använder JIT där .NET stöder dynamisk kompilering, med undantag för Android. Sätt `EUTHERDRIVE_PS2_DISABLE_JIT=1` före start för att köra tolken i appen. Headless har `--no-jit`. |
 | **VU0 (COP2) & VU1** | Fungerande | `EutherEmotion.Core/Cpu/Vu0State.cs` (komplett 3D-matte: `VMULA`/`VMADDA`/`VMSUBA`, `VFTOI`/`VITOF`, `VDIV`/`VSQRT`/`VRSQRT`, `VOPMULA`/`VOPMSUB`, `VCLIPw`), `Vu1Unit.cs` (VLIW micro-mode + `XGKICK` -> GIF PATH1). |
 | **Minne, Bus, DMAC, VIF, SIF** | Fungerande | `EeMemory.cs` (32 MB RDRAM, 16 KB Scratchpad, 4 MB BIOS, 2 MB IOP RAM, 4 KB fastmem + TLB KSEG3-mappning), `EeBus.cs`, `EeDmac.cs` (10 kanaler, chain mode, 64-bit `TTE=1`), `VifUnit.cs`, `SifController.cs`, `MchController.cs`. |
 | **GIF & GS (Software + Hardware-gränssnitt)** | Fungerande | `GifController.cs` (`PACKED`/`REGLIST`/`IMAGE`), `SoftwareGsRenderer.cs` (4 MB VRAM, `SMODE2`/`DISPLAY`/`DISPFB` interlace-scanout, `FBMSK`, `ALPHA_1/2`, `TEST_1/2` alpha- & Z-test, `ZBUF_1/2`, `PSMT8`/`PSMT4` CLUT-paletter, `PSMCT16`/`24`/`32`, `BITBLTBUF`/`HWREG`, `ST`/`UV`-texturer, `OnVBlank` `VSINT`/`FIELD` + `FINISH`/`SIGNAL` IRQ), `HardwareGsRenderer.cs` (GPU-batcher förberedd för OpenGL/Vulkan). |
@@ -36,7 +36,7 @@
    Sidlayouten för PSMCT32, PSMCT16, PSMCT16S, PSMT8 och PSMT4 har kontrollerats.
    Trianglar använder perspektivkorrekta texturkoordinater. Kontroll av paletter och noggrann VU-timing återstår.
 2. **Prestanda & JIT:**
-   - Lägg till exekveringsräknare (hot-block-tröskel, t.ex. 32 körningar) i `EeJit` så kalla init-block tolkas medan varma spel- och loopblock JIT-kompileras.
+   - Profilera kvarvarande tolkad kod under spel och jämför fler titlar med och utan JIT.
    - Utöka `EeJit` med branch-linking samt inlining av FPU/VU0/MMI för högre FPS i riktiga spel.
 3. **GPU-acceleration i `EutherDrive.UI`:**
    - Koppla `HardwareGsRenderer.OnFlushTriangles` till `EutherDrive.UI`:s OpenGL/Vulkan-yta för hårdvaruaccelererad PS2-rendering.

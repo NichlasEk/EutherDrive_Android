@@ -95,19 +95,26 @@ public sealed class SoftwareGsRenderer : IGsRenderer
     private int _pendingBits;
     private readonly uint[] _zFormat = [0x30, 0x30];
 
+    private readonly Triangle[]? _triangles;
+    private int _triangleCount, _top, _bottom, _right, _estimatedPixels, _drawContext;
+    private readonly record struct Triangle(Vertex A, Vertex B, Vertex C,
+        int Left, int Right, int Top, int Bottom, long Area, bool Flip);
+
     private GsCommandQueue? _queue;
-    private long _primitivesDrawn;
+    private long _primitivesDrawn, _parallelBatches;
 
     public SoftwareGsRenderer() { }
 
     public SoftwareGsRenderer(bool threaded)
     {
-        if (threaded) _queue = new GsCommandQueue(ApplyRegister);
+        if (threaded && Environment.ProcessorCount >= 4) _triangles = new Triangle[128];
+        if (threaded) _queue = new GsCommandQueue(ApplyQueuedRegister, FinishTriangles);
     }
 
     public void Flush() => _queue?.Flush();
 
     public long PrimitivesDrawn { get { Flush(); return _primitivesDrawn; } }
+    public long ParallelBatchCount { get { Flush(); return _parallelBatches; } }
     public long SignalCount { get; private set; }
     public long FinishCount { get; private set; }
     public Span<byte> Vram { get { Flush(); return _vram; } }
@@ -152,7 +159,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         _scay1[0] = _scay1[1] = 447;
         _vCount = 0;
         _trxActive = false;
-        _primitivesDrawn = 0;
+        _primitivesDrawn = _parallelBatches = 0;
         SignalCount = 0;
         FinishCount = 0;
     }
@@ -223,6 +230,17 @@ public sealed class SoftwareGsRenderer : IGsRenderer
             _queue.Add(reg, value);
         else
             ApplyRegister(reg, value);
+    }
+
+    private void ApplyQueuedRegister(byte reg, ulong value)
+    {
+        // Only vertex attributes and positions can change during a batch.
+        // PRIM also resets the strip, but writing the same value preserves
+        // the drawing state used by triangles already in the batch.
+        if (_triangleCount != 0 && reg is not (1 or 2 or 3 or 4 or 5 or 0xC or 0xD) &&
+            !(reg == 0 && (value & 0x7FF) == _primRegister))
+            FinishTriangles();
+        ApplyRegister(reg, value);
     }
 
     private void ApplyRegister(byte reg, ulong value)
@@ -951,6 +969,96 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         bool flip = area < 0;
         if (flip) area = -area;
 
+        if (_triangles == null)
+        {
+            DrawRows(ctx, v0, v1, v2, minX, maxX, minY, maxY, area, flip);
+            return;
+        }
+
+        if (_triangleCount == 0)
+        {
+            _top = minY;
+            _bottom = maxY;
+            _right = maxX;
+            _drawContext = ctx;
+            _estimatedPixels = 0;
+        }
+        _top = Math.Min(_top, minY);
+        _bottom = Math.Max(_bottom, maxY);
+        _right = Math.Max(_right, maxX);
+        _estimatedPixels += Math.Min((int)(area / 2), (maxX - minX + 1) * (maxY - minY + 1));
+        _triangles[_triangleCount++] = new(v0, v1, v2, minX, maxX, minY, maxY, area, flip);
+        if (_triangleCount == _triangles.Length) FinishTriangles();
+    }
+
+    private static readonly ParallelOptions BandOptions = new() { MaxDegreeOfParallelism = 4 };
+
+    private void FinishTriangles()
+    {
+        if (_triangleCount == 0) return;
+        if (_estimatedPixels >= 16384 && _bottom - _top >= 31 && IndependentRows(_drawContext, _right, _bottom))
+        {
+            Parallel.For(_top >> 4, (_bottom >> 4) + 1, BandOptions, DrawBand);
+            _parallelBatches++;
+        }
+        else
+            DrawRange(_top, _bottom);
+        _triangleCount = 0;
+    }
+
+    private void DrawBand(int band) => DrawRange(band * 16, band * 16 + 15);
+
+    private void DrawRange(int first, int last)
+    {
+        // Each band preserves primitive order for blending and depth tests.
+        // Parallel.For joins all bands before any new GS state is applied.
+        for (int i = 0; i < _triangleCount; i++)
+        {
+            ref readonly var t = ref _triangles![i];
+            if (t.Top > last || t.Bottom < first) continue;
+            DrawRows(_drawContext, t.A, t.B, t.C, t.Left, t.Right,
+                Math.Max(first, t.Top), Math.Min(last, t.Bottom), t.Area, t.Flip);
+        }
+    }
+
+    // Only split a batch when its writable pages are disjoint from all
+    // other surfaces. Prove row uniqueness before considering the texture:
+    // neither the X coordinate nor the last page may wrap to another row.
+    private bool IndependentRows(int ctx, int maxX, int maxY)
+    {
+        int stride = _fbWidth[ctx] >> 6;
+        if (_fbPsm[ctx] != 0 || maxX >= _fbWidth[ctx]) return false;
+        int columns = (maxX >> 6) + 1;
+        uint fb = _fbBase[ctx];
+        uint end = fb + (uint)(((maxY >> 5) * stride + columns) * 8192);
+        if (end > VramSize) return false;
+
+        ulong test = _testReg[ctx];
+        bool depth = (test & 0x10000) != 0 &&
+            ((test & 0x70000) != 0x30000 || !_zbufMask[ctx]);
+        uint zb = _zbufBase[ctx], zEnd = zb;
+        if (depth)
+        {
+            int shift = (_zFormat[ctx] & 2) != 0 ? 6 : 5;
+            zEnd += (uint)(((maxY >> shift) * stride + columns) * 8192);
+            if (zEnd > VramSize || (fb < zEnd && zb < end)) return false;
+        }
+
+        if ((EffectivePrim & (1u << 4)) == 0) return true;
+        // The CLUT was copied at TEX0 time. Only texel reads can alias.
+        uint format = _texPsm[ctx];
+        int xShift = format is 0x13 or 0x14 ? 7 : 6;
+        int yShift = format switch { 0x14 => 7, 0x13 or 2 or 10 => 6, _ => 5 };
+        int lastPage = ((_texHeight[ctx] - 1) >> yShift) * (_texBufWidth[ctx] >> xShift)
+                     + ((_texWidth[ctx] - 1) >> xShift);
+        uint tex = _texBase[ctx], texEnd = tex + (uint)((lastPage + 1) * 8192);
+        return texEnd <= VramSize && (texEnd <= fb || tex >= end) &&
+            (!depth || texEnd <= zb || tex >= zEnd);
+    }
+
+    private void DrawRows(int ctx, Vertex v0, Vertex v1, Vertex v2,
+        int minX, int maxX, int minY, int maxY, long area, bool flip)
+    {
         // Only one triangle owns a shared edge. Keep interpolation weights
         // unbiased so translucent strips do not blend twice on the diagonal.
         static bool TopLeft(Vertex a, Vertex b, bool reverse) =>

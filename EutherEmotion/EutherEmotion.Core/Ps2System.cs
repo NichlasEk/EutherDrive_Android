@@ -67,7 +67,9 @@ public sealed class Ps2System : IDisposable
         Scheduler = new EventScheduler();
         Ee = new EeInterpreter(Bus);
         Jit = new EeJit(Ee);
-        Ee.OnCacheFlush = () => Jit.InvalidateAll();
+        // The JIT compares the mapped instructions on every block entry.
+        // CACHE need not evict unchanged code, even when a game flushes
+        // the instruction cache repeatedly during a frame.
         IopBus = new IopBus(Memory, Sif, Dmac);
         Iop = new IopCpu(IopBus);
 
@@ -92,7 +94,7 @@ public sealed class Ps2System : IDisposable
         Vu1.Reset();
         Scheduler.Reset();
         Ee.Reset(0xBFC0_0000u);
-        Jit.InvalidateAll();
+        Jit.Reset();
         IopBus.Reset();
         Iop.Reset();
         _iopCycleDebt = 0;
@@ -194,7 +196,7 @@ public sealed class Ps2System : IDisposable
 
         // Load game's BOOT2 ELF into EE RAM while keeping the real Sony kernel & IOP alive
         var elfRes = ElfLoader.Load(elfBytes, Bus);
-        Jit.InvalidateAll();
+        Jit.Reset();
 
         Ee.State.Pc = elfRes.EntryPoint;
         Ee.State.NextPc = elfRes.EntryPoint + 4;
@@ -212,7 +214,7 @@ public sealed class Ps2System : IDisposable
         int total = 0;
         while (total < count && Ee.State.Halted == 0)
         {
-            int slice = Math.Min(count - total, UseJit ? 1024 : 256);
+            int slice = Math.Min(count - total, 256);
             int ran = UseJit ? Jit.RunBlock(slice) : Ee.RunBlock(slice);
             if (ran <= 0) break;
 
