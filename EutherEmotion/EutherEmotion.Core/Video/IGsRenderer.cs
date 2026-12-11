@@ -10,5 +10,6 @@ public interface IGsRenderer : IDisposable
     ulong ReadPrivilegedRegister(uint paddr);
     void WritePrivilegedRegister(uint paddr, ulong value);
     void WriteInternalRegister(byte reg, ulong value);
+    void OnVBlank();
     ReadOnlySpan<byte> GetFrameBufferBgra32(out int width, out int height, out int stride);
 }

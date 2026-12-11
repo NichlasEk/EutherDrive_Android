@@ -56,6 +56,8 @@ public sealed class Ps2System : IDisposable
         Vif1.OnMscal = (addr, top, itop) =>
             Vu1.ExecuteMicro(addr == 0xFFFF_FFFFu ? (Vu1.Pc >> 3) : addr, top, itop);
         Intc = new EeIntc();
+        if (Gs is SoftwareGsRenderer swGs)
+            swGs.OnGsIrq = () => Intc.Raise(EeIrq.Gs);
         Timers = new EeTimers(Intc);
         Sio = new EeSio();
         Mch = new MchController();
@@ -117,6 +119,7 @@ public sealed class Ps2System : IDisposable
     {
         Scheduler.ScheduleRelative(EventScheduler.CyclesPerFrameNtsc, ScheduledEventKind.VBlankStart, (_, _) =>
         {
+            Gs.OnVBlank();
             Intc.Raise(EeIrq.VBlankStart);
             if (IopEnabled) IopBus.IStat |= 1u << 0; // IOP VBlank Start
             Scheduler.ScheduleRelative(EventScheduler.CyclesPerFrameNtsc / 12, ScheduledEventKind.VBlankEnd, (_, _) =>

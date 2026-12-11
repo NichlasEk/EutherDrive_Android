@@ -62,6 +62,8 @@ public sealed class HardwareGsRenderer : IGsRenderer
 
     public void WritePrivilegedRegister(uint paddr, ulong value) => _softwareFallback.WritePrivilegedRegister(paddr, value);
 
+    public void OnVBlank() => _softwareFallback.OnVBlank();
+
     public void WriteInternalRegister(byte reg, ulong value)
     {
         // Always mirror to software fallback so VRAM readbacks / headless dumps stay exact

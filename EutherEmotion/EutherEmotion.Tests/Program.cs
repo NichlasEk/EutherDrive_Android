@@ -23,6 +23,7 @@ internal static unsafe class Program
         Run("R5900 COP0 TLBWI KSEG3 (0xFFFF8000) page-table mapping", TestTlbMapping);
         Run("R5900 COP1 single-precision FPU", TestCop1Fpu);
         Run("GIF PATH3 DMA -> Software GS rasterizer & scanout", TestGifAndSoftwareGs);
+        Run("Software GS CSR VSync/FINISH, texture & alpha blending", TestGsCsrTextureAlpha);
         Run("VU1 micro-mode XGKICK -> GIF PATH1 -> GS scanout", TestVu1XgKick);
         Run("HardwareGsRenderer GPU triangle/sprite batching", TestHardwareGsBatcher);
         Run("SPU2 48-voice PS-ADPCM decoder & stereo mixer", TestSpu2Adpcm);
@@ -301,6 +302,36 @@ internal static unsafe class Program
         AssertEq(fb[pxOff + 0], (byte)0x20, "GS sprite B");
         AssertEq(fb[pxOff + 1], (byte)0x10, "GS sprite G");
         AssertEq(fb[pxOff + 2], (byte)0xFF, "GS sprite R");
+    }
+
+    private static void TestGsCsrTextureAlpha()
+    {
+        using var ps2 = new Ps2System();
+        var swGs = (EutherEmotion.Core.Video.SoftwareGsRenderer)ps2.Gs;
+
+        // Verify CSR VSINT (bit 3) and FIELD toggle (bit 13) on VBlank + FINISH (bit 1)
+        ulong csrBefore = swGs.Csr;
+        swGs.OnVBlank();
+        Assert((swGs.Csr & (1ul << 3)) != 0, "GS CSR VSINT set on VBlank");
+        Assert(((swGs.Csr ^ csrBefore) & (1ul << 13)) != 0, "GS CSR FIELD toggled on VBlank");
+        swGs.WriteInternalRegister(0x61, 0ul); // FINISH
+        Assert((swGs.Csr & (1ul << 1)) != 0, "GS CSR FINISH set");
+
+        // Draw opaque blue background sprite (0,0)-(40,40), then 50% alpha red sprite on top
+        swGs.WriteInternalRegister(0x00, 6ul); // Sprite, opaque
+        swGs.WriteInternalRegister(0x01, 0x80FF0000ul); // B=255
+        swGs.WriteInternalRegister(0x05, 0ul);
+        swGs.WriteInternalRegister(0x05, ((40ul << 4) & 0xFFFFul) | (((40ul << 4) & 0xFFFFul) << 16));
+
+        swGs.WriteInternalRegister(0x00, 6ul | (1ul << 6)); // Sprite + ABE (alpha blend)
+        swGs.WriteInternalRegister(0x01, 0x400000FFul); // R=255, A=0x40 (50%)
+        swGs.WriteInternalRegister(0x05, 0ul);
+        swGs.WriteInternalRegister(0x05, ((40ul << 4) & 0xFFFFul) | (((40ul << 4) & 0xFFFFul) << 16));
+
+        var fb = swGs.GetFrameBufferBgra32(out _, out _, out int stride);
+        int off = 10 * stride + 10 * 4;
+        Assert(fb[off + 0] > 100 && fb[off + 0] < 140, $"Alpha blended B expected ~127, got {fb[off + 0]}");
+        Assert(fb[off + 2] > 100 && fb[off + 2] < 140, $"Alpha blended R expected ~127, got {fb[off + 2]}");
     }
 
     private static void TestVu1XgKick()

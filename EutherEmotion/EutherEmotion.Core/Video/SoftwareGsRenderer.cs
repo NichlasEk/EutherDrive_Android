@@ -32,10 +32,17 @@ public sealed class SoftwareGsRenderer : IGsRenderer
     // Internal GS drawing state (contexts 0 & 1)
     private uint _prim;
     private byte _curR, _curG, _curB, _curA;
+    private int _curU, _curV; // 12.4 fixed-point UV
 
-    private readonly uint[] _fbBase = new uint[2];   // FBP * 2048 words = FBP * 8192 bytes
-    private readonly int[] _fbWidth = [640, 640];    // FBW * 64 pixels
+    private readonly uint[] _fbBase = new uint[2];
+    private readonly int[] _fbWidth = [640, 640];
     private readonly uint[] _fbPsm = new uint[2];
+    private readonly uint[] _texBase = new uint[2];
+    private readonly int[] _texWidth = [64, 64];
+    private readonly int[] _texHeight = [64, 64];
+    private readonly int[] _texBufWidth = [64, 64];
+    private readonly uint[] _texPsm = new uint[2];
+    private readonly ulong[] _alphaReg = new ulong[2];
     private readonly int[] _xyOffX = new int[2];     // 12.4 fixed point
     private readonly int[] _xyOffY = new int[2];
     private readonly int[] _scax0 = [0, 0];
@@ -47,8 +54,11 @@ public sealed class SoftwareGsRenderer : IGsRenderer
     private struct Vertex
     {
         public int X, Y;
+        public int U, V;
         public byte R, G, B, A;
     }
+
+    public Action? OnGsIrq { get; set; }
 
     private readonly Vertex[] _vQueue = new Vertex[3];
     private int _vCount;
@@ -95,6 +105,14 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         _vCount = 0;
         _trxActive = false;
         PrimitivesDrawn = 0;
+    }
+
+    public void OnVBlank()
+    {
+        // Set VSINT (bit 3) and toggle FIELD (bit 13) so sceGsSyncV() sees VSync & alternating fields!
+        Csr = (Csr | (1ul << 3)) ^ (1ul << 13);
+        if ((Imr & (1ul << 11)) == 0)
+            OnGsIrq?.Invoke();
     }
 
     public ulong ReadPrivilegedRegister(uint paddr) => paddr switch
@@ -149,6 +167,41 @@ public sealed class SoftwareGsRenderer : IGsRenderer
                 _curG = (byte)((value >> 8) & 0xFFu);
                 _curB = (byte)((value >> 16) & 0xFFu);
                 _curA = (byte)((value >> 24) & 0xFFu);
+                break;
+
+            case 0x03: // UV (14-bit 10.4 fixed point)
+                _curU = (int)(value & 0x3FFFu);
+                _curV = (int)((value >> 16) & 0x3FFFu);
+                break;
+
+            case 0x06: // TEX0_1
+            case 0x07: // TEX0_2
+            {
+                int ctx = reg - 0x06;
+                _texBase[ctx] = (uint)(value & 0x3FFFu) * 256u;
+                _texBufWidth[ctx] = Math.Max(64, (int)((value >> 14) & 0x3Fu) * 64);
+                _texPsm[ctx] = (uint)((value >> 20) & 0x3Fu);
+                int tw = (int)((value >> 26) & 0xFu);
+                int th = (int)((value >> 30) & 0xFu);
+                _texWidth[ctx] = 1 << Math.Min(tw, 10);
+                _texHeight[ctx] = 1 << Math.Min(th, 10);
+                break;
+            }
+
+            case 0x42: // ALPHA_1
+            case 0x43: // ALPHA_2
+                _alphaReg[reg - 0x42] = value;
+                break;
+
+            case 0x60: // SIGNAL
+                SigLblId = (SigLblId & 0xFFFF_FFFF_0000_0000ul) | (value & 0xFFFF_FFFFul);
+                Csr |= 1ul << 0;
+                if ((Imr & (1ul << 8)) == 0) OnGsIrq?.Invoke();
+                break;
+
+            case 0x61: // FINISH
+                Csr |= 1ul << 1;
+                if ((Imr & (1ul << 9)) == 0) OnGsIrq?.Invoke();
                 break;
 
             case 0x04: // XYZF2
@@ -272,6 +325,8 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         {
             X = (rawX - _xyOffX[ctx]) >> 4,
             Y = (rawY - _xyOffY[ctx]) >> 4,
+            U = _curU,
+            V = _curV,
             R = _curR,
             G = _curG,
             B = _curB,
@@ -345,10 +400,56 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         uint rgba = PackRgba(v1.R, v1.G, v1.B, v1.A);
         uint baseAddr = _fbBase[ctx];
         int width = _fbWidth[ctx];
+        bool textured = (_prim & (1u << 4)) != 0;
+        bool alphaBlend = (_prim & (1u << 6)) != 0;
+
+        int spanX = Math.Max(1, x1 - x0);
+        int spanY = Math.Max(1, y1 - y0);
 
         for (int y = y0; y < y1; y++)
+        {
             for (int x = x0; x < x1; x++)
-                WriteVramPixel32(baseAddr, width, x, y, rgba);
+            {
+                uint srcRgba = rgba;
+                if (textured)
+                {
+                    int u = (v0.U + (v1.U - v0.U) * (x - x0) / spanX) >> 4;
+                    int v = (v0.V + (v1.V - v0.V) * (y - y0) / spanY) >> 4;
+                    srcRgba = SampleTexture32(ctx, u, v);
+                }
+
+                if (alphaBlend)
+                    srcRgba = BlendAlpha(ReadVramPixel32(baseAddr, width, x, y), srcRgba);
+
+                WriteVramPixel32(baseAddr, width, x, y, srcRgba);
+            }
+        }
+    }
+
+    private uint SampleTexture32(int ctx, int u, int v)
+    {
+        int w = _texWidth[ctx];
+        int h = _texHeight[ctx];
+        u = Math.Clamp(u, 0, w - 1);
+        v = Math.Clamp(v, 0, h - 1);
+        return ReadVramPixel32(_texBase[ctx], _texBufWidth[ctx], u, v);
+    }
+
+    private uint ReadVramPixel32(uint baseAddr, int stridePixels, int x, int y)
+    {
+        if (x < 0 || y < 0) return 0;
+        uint byteOff = (baseAddr + (uint)((y * stridePixels + x) * 4)) & (VramSize - 4u);
+        return (uint)(_vram[byteOff] | (_vram[byteOff + 1] << 8) | (_vram[byteOff + 2] << 16) | (_vram[byteOff + 3] << 24));
+    }
+
+    private static uint BlendAlpha(uint dst, uint src)
+    {
+        int a = Math.Min(128, (int)((src >> 24) & 0xFFu)); // PS2 0x80 = 1.0 alpha
+        int invA = 128 - a;
+        byte r = (byte)((((src & 0xFF) * a) + ((dst & 0xFF) * invA)) >> 7);
+        byte g = (byte)(((((src >> 8) & 0xFF) * a) + (((dst >> 8) & 0xFF) * invA)) >> 7);
+        byte b = (byte)(((((src >> 16) & 0xFF) * a) + (((dst >> 16) & 0xFF) * invA)) >> 7);
+        return PackRgba(r, g, b, 0x80);
     }
 
     private void DrawLine(int ctx, Vertex v0, Vertex v1)
