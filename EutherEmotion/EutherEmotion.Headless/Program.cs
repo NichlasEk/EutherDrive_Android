@@ -21,6 +21,7 @@ internal static class Program
         int maxSteps = 1_000_000;
         bool trace = false;
         bool logMmio = false;
+        bool noJit = false;
         bool bench = false;
 
         for (int i = 0; i < args.Length; i++)
@@ -48,6 +49,9 @@ internal static class Program
                 case "--mmio":
                     logMmio = true;
                     break;
+                case "--no-jit":
+                    noJit = true;
+                    break;
                 case "--bench":
                     bench = true;
                     break;
@@ -61,6 +65,7 @@ internal static class Program
         }
 
         using var ps2 = new Ps2System();
+        ps2.UseJit = !noJit;
         ps2.OnConsoleOutput = msg => Console.Write(msg);
         ps2.OnIopConsoleOutput = msg => Console.Write(msg);
 

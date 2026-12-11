@@ -65,6 +65,7 @@ public sealed class Ps2System : IDisposable
         Scheduler = new EventScheduler();
         Ee = new EeInterpreter(Bus);
         Jit = new EeJit(Ee);
+        Ee.OnCacheFlush = () => Jit.InvalidateAll();
         IopBus = new IopBus(Memory, Sif, Dmac);
         Iop = new IopCpu(IopBus);
 

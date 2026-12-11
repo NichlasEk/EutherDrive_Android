@@ -28,6 +28,9 @@ public sealed unsafe class EeInterpreter
     /// <summary>Optional warning callback for unimplemented instructions.</summary>
     public Action<uint, uint, string>? UnimplementedHook { get; set; }
 
+    /// <summary>Invoked on R5900 CACHE instruction (used to invalidate JIT code cache).</summary>
+    public Action? OnCacheFlush { get; set; }
+
     private readonly TlbEntry[] _tlb = new TlbEntry[48];
 
     public EeInterpreter(EeBus bus)
@@ -366,7 +369,9 @@ public sealed unsafe class EeInterpreter
                 Bus.Write32(addr & ~3u, (mem & mask) | (val << shift));
                 break;
             }
-            case 0x2F: break; // CACHE (no-op in interpreter)
+            case 0x2F: // CACHE (invalidate JIT code cache on I-cache flush)
+                OnCacheFlush?.Invoke();
+                break;
 
             case 0x31: // LWC1
                 State.WriteFprU32(rt, Bus.Read32((uint)(State.ReadGprU32(rs) + simm)));
