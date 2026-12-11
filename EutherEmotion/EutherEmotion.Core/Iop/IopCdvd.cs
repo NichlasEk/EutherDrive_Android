@@ -15,7 +15,7 @@ public sealed class IopCdvd
     private readonly Queue<byte> _nParams = new(32);
 
     private byte _nCmd;
-    private byte _nStatus = 0x40; // Ready
+    private byte _nStatus = 0x4E; // Ready + Mechacon ready (0x40 | 0x0E)
     private byte _iStat;
     private byte _sCmd;
 
@@ -24,6 +24,8 @@ public sealed class IopCdvd
     private readonly byte[] _sectorBuf = new byte[2048];
 
     public Iso9660Disc? Disc { get; set; }
+    public Action<string>? Log { get; set; }
+    public Action? OnReadReady { get; set; }
     public bool HasPendingRead => _readSectorsLeft > 0;
 
     public IopCdvd(Action<int> raiseIrq)
@@ -37,26 +39,35 @@ public sealed class IopCdvd
         _sResult.Clear();
         _nParams.Clear();
         _nCmd = 0;
-        _nStatus = 0x40;
+        _nStatus = 0x4E;
         _iStat = 0;
         _sCmd = 0;
     }
 
+    private int _readLogCount;
+
     public byte Read8(uint paddr)
     {
-        switch (paddr & 0xFFu)
+        byte val = (paddr & 0xFFu) switch
         {
-            case 0x04: return _nCmd;
-            case 0x05: return _nStatus;                  // Ready (bit 6 = 1)
-            case 0x06: return 0x00;                      // Error
-            case 0x08: return _iStat;
-            case 0x0A: return 0x02;                      // Drive status: Pause/Ready
-            case 0x0F: return Disc == null ? (byte)0x00 : (Disc.Info.IsDvd ? (byte)0x14 : (byte)0x12); // PS2 DVD (0x14) or PS2 CD (0x12)
-            case 0x16: return _sCmd;
-            case 0x17: return _sResult.Count == 0 ? (byte)0x40 : (byte)0x00; // S-status: bit 6 = result FIFO empty
-            case 0x18: return _sResult.Count > 0 ? _sResult.Dequeue() : (byte)0;
-            default: return 0;
+            0x04 => _nCmd,
+            0x05 => _nStatus,
+            0x06 => 0x00,
+            0x08 => _iStat,
+            0x0A => 0x02,
+            0x0B => 0x02, // Sticky drive status
+            0x0F => Disc == null ? (byte)0x00 : (Disc.Info.IsDvd ? (byte)0x14 : (byte)0x12),
+            0x16 => _sCmd,
+            0x17 => _sResult.Count == 0 ? (byte)0x40 : (byte)0x00,
+            0x18 => _sResult.Count > 0 ? _sResult.Dequeue() : (byte)0,
+            _ => 0
+        };
+        if (_readLogCount < 25)
+        {
+            Log?.Invoke($"[CDVD R8] 0x{paddr:X8} -> 0x{val:X2}");
+            _readLogCount++;
         }
+        return val;
     }
 
     public void Write8(uint paddr, byte value)
@@ -90,10 +101,17 @@ public sealed class IopCdvd
             byte[] p = _nParams.ToArray();
             _readLsn = (uint)(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24));
             _readSectorsLeft = (uint)(p[4] | (p[5] << 8) | (p[6] << 16) | (p[7] << 24));
+            Log?.Invoke($"[CDVD N-CMD] cmd=0x{cmd:X2} lsn={_readLsn} sectors={_readSectorsLeft}");
+        }
+        else
+        {
+            Log?.Invoke($"[CDVD N-CMD] cmd=0x{cmd:X2} params={_nParams.Count}");
         }
 
         _nParams.Clear();
-        _nStatus = 0x40; // Ready
+        _nStatus = 0x4E; // Ready
+        if (_readSectorsLeft > 0)
+            OnReadReady?.Invoke();
         _iStat |= 0x01;  // Data ready / command done
         _raiseIrq(2);    // CDVD IRQ
     }
@@ -111,6 +129,7 @@ public sealed class IopCdvd
 
     private void ExecuteSCommand(byte cmd)
     {
+        Log?.Invoke($"[CDVD S-CMD] cmd=0x{cmd:X2} params={_sParams.Count}");
         _sResult.Clear();
         switch (cmd)
         {

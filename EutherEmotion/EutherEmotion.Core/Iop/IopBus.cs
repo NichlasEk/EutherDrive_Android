@@ -48,6 +48,7 @@ public sealed unsafe class IopBus
         _eeDmac = eeDmac;
         Timers = new IopTimers(bit => IStat |= 1u << bit);
         Cdvd = new IopCdvd(bit => IStat |= 1u << bit);
+        Cdvd.OnReadReady = () => { if ((_cdvdChcr & (1u << 24)) != 0) RunIopCdvdDma(); };
         Sio2 = new IopSio2(bit => IStat |= 1u << bit);
         Spu2 = new IopSpu2();
     }
@@ -329,6 +330,9 @@ public sealed unsafe class IopBus
 
     private void RunIopCdvdDma()
     {
+        if (!Cdvd.HasPendingRead)
+            return; // Wait for N-command ReadCD/ReadDVD
+
         uint blockSize = _cdvdBcr & 0xFFFFu;
         uint blockCount = (_cdvdBcr >> 16) & 0xFFFFu;
         uint totalBytes = blockSize * 4u * Math.Max(1u, blockCount);

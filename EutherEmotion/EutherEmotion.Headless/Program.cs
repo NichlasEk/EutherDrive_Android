@@ -76,10 +76,11 @@ internal static class Program
             int iopMmioCount = 0;
             ps2.IopBus.LogMmio = msg =>
             {
-                if (msg.Contains("SIF") || iopMmioCount < 20)
+                if (msg.Contains("SIF") || msg.Contains("CDVD") || iopMmioCount < 20)
                     Console.WriteLine(msg);
                 iopMmioCount++;
             };
+            ps2.IopBus.Cdvd.Log = msg => Console.WriteLine(msg);
         }
 
         if (trace)
