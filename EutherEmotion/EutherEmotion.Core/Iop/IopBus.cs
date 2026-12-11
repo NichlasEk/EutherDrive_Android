@@ -31,6 +31,8 @@ public sealed unsafe class IopBus
     private uint _spu1Madr, _spu1Bcr, _spu1Chcr;
     private uint _sif0Madr, _sif0Bcr, _sif0Chcr, _sif0Tadr;
     private uint _sif1Madr, _sif1Bcr, _sif1Chcr;
+    private uint _sio2InMadr, _sio2InBcr, _sio2InChcr;
+    private uint _sio2OutMadr, _sio2OutBcr, _sio2OutChcr;
     private uint _sif1Addr, _sif1WordsRemaining;
     private bool _sif1End, _sif1Irq;
     private uint _dpcr, _dpcr2, _dicr, _dicr2, _dmacEn;
@@ -50,6 +52,7 @@ public sealed unsafe class IopBus
         Cdvd = new IopCdvd(bit => IStat |= 1u << bit);
         Cdvd.OnReadReady = () => { if ((_cdvdChcr & (1u << 24)) != 0) RunIopCdvdDma(); };
         Sio2 = new IopSio2(bit => IStat |= 1u << bit);
+        Sio2.OnTransferComplete = () => { if ((_sio2OutChcr & (1u << 24)) != 0) RunIopSio2OutDma(); };
         Spu2 = new IopSpu2();
     }
 
@@ -68,6 +71,8 @@ public sealed unsafe class IopBus
         _spu1Madr = _spu1Bcr = _spu1Chcr = 0;
         _sif0Madr = _sif0Bcr = _sif0Chcr = _sif0Tadr = 0;
         _sif1Madr = _sif1Bcr = _sif1Chcr = 0;
+        _sio2InMadr = _sio2InBcr = _sio2InChcr = 0;
+        _sio2OutMadr = _sio2OutBcr = _sio2OutChcr = 0;
         _sif1Addr = _sif1WordsRemaining = 0;
         _sif1End = _sif1Irq = false;
         _dpcr = _dpcr2 = _dicr = _dicr2 = _dmacEn = 0;
@@ -191,6 +196,12 @@ public sealed unsafe class IopBus
             0x1F80_1530 => _sif1Madr,
             0x1F80_1534 => _sif1Bcr,
             0x1F80_1538 => _sif1Chcr,
+            0x1F80_1540 => _sio2InMadr,
+            0x1F80_1544 => _sio2InBcr,
+            0x1F80_1548 => _sio2InChcr,
+            0x1F80_1550 => _sio2OutMadr,
+            0x1F80_1554 => _sio2OutBcr,
+            0x1F80_1558 => _sio2OutChcr,
             _ => LogUnhandledRead(p)
         };
     }
@@ -299,6 +310,24 @@ public sealed unsafe class IopBus
                     PumpIopSif1Dma();
                 break;
 
+            // IOP SIO2in DMA (ch11: IOP RAM -> SIO2 FIFO_IN)
+            case 0x1F80_1540: _sio2InMadr = value; break;
+            case 0x1F80_1544: _sio2InBcr = value; break;
+            case 0x1F80_1548:
+                _sio2InChcr = value;
+                if ((value & (1u << 24)) != 0)
+                    RunIopSio2InDma();
+                break;
+
+            // IOP SIO2out DMA (ch12: SIO2 FIFO_OUT -> IOP RAM)
+            case 0x1F80_1550: _sio2OutMadr = value; break;
+            case 0x1F80_1554: _sio2OutBcr = value; break;
+            case 0x1F80_1558:
+                _sio2OutChcr = value;
+                if ((value & (1u << 24)) != 0 && Sio2.HasOutput)
+                    RunIopSio2OutDma();
+                break;
+
             case 0x1F80_3800:
                 OnTtyChar?.Invoke((char)(value & 0xFFu));
                 break;
@@ -352,6 +381,32 @@ public sealed unsafe class IopBus
         _cdvdMadr = (addr + transferred) & 0x001F_FFFFu;
         _cdvdChcr &= ~(1u << 24);
         RaiseDmaIrq(3);
+    }
+
+    private void RunIopSio2InDma()
+    {
+        uint blockSize = _sio2InBcr & 0xFFFFu;
+        uint blockCount = (_sio2InBcr >> 16) & 0xFFFFu;
+        uint totalBytes = blockSize * 4u * Math.Max(1u, blockCount);
+        uint addr = _sio2InMadr & 0x001F_FFFFu;
+        for (uint i = 0; i < totalBytes; i++)
+            Sio2.Write32(0x1F80_8260u, _memory.IopRam[(addr + i) & (EeMemory.IopRamSize - 1)]);
+        _sio2InMadr = (addr + totalBytes) & 0x001F_FFFFu;
+        _sio2InChcr &= ~(1u << 24);
+        RaiseDmaIrq(11);
+    }
+
+    private void RunIopSio2OutDma()
+    {
+        uint blockSize = _sio2OutBcr & 0xFFFFu;
+        uint blockCount = (_sio2OutBcr >> 16) & 0xFFFFu;
+        uint totalBytes = blockSize * 4u * Math.Max(1u, blockCount);
+        uint addr = _sio2OutMadr & 0x001F_FFFFu;
+        for (uint i = 0; i < totalBytes; i++)
+            _memory.IopRam[(addr + i) & (EeMemory.IopRamSize - 1)] = (byte)Sio2.Read32(0x1F80_8264u);
+        _sio2OutMadr = (addr + totalBytes) & 0x001F_FFFFu;
+        _sio2OutChcr &= ~(1u << 24);
+        RaiseDmaIrq(12);
     }
 
     private void RunIopSif0Dma()

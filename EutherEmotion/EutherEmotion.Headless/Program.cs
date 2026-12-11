@@ -23,6 +23,7 @@ internal static class Program
         bool logMmio = false;
         bool noJit = false;
         bool bench = false;
+        bool hotspots = false;
 
         for (int i = 0; i < args.Length; i++)
         {
@@ -55,6 +56,9 @@ internal static class Program
                 case "--bench":
                     bench = true;
                     break;
+                case "--hotspots":
+                    hotspots = true;
+                    break;
             }
         }
 
@@ -71,17 +75,16 @@ internal static class Program
 
         if (logMmio)
         {
-            int mmioCount = 0;
+            var seenEeMmio = new HashSet<string>();
             ps2.Bus.LogMmio = msg =>
             {
-                if (mmioCount < 60)
+                if (seenEeMmio.Add(msg))
                     Console.WriteLine(msg);
-                mmioCount++;
             };
             int iopMmioCount = 0;
             ps2.IopBus.LogMmio = msg =>
             {
-                if (msg.Contains("SIF") || msg.Contains("CDVD") || iopMmioCount < 20)
+                if (msg.Contains("CDVD") || iopMmioCount < 20)
                     Console.WriteLine(msg);
                 iopMmioCount++;
             };
@@ -121,7 +124,29 @@ internal static class Program
         }
 
         var sw = Stopwatch.StartNew();
-        int executed = ps2.RunInstructions(maxSteps);
+        int executed = 0;
+        var eeSamples = hotspots ? new Dictionary<uint, int>() : null;
+        var iopSamples = hotspots ? new Dictionary<uint, int>() : null;
+        if (hotspots)
+        {
+            while (executed < maxSteps && ps2.Ee.State.Halted == 0)
+            {
+                int ran = ps2.RunInstructions(Math.Min(10000, maxSteps - executed));
+                if (ran <= 0) break;
+                executed += ran;
+                if (executed > maxSteps * 2 / 3)
+                {
+                    uint ep = ps2.Ee.State.Pc & ~0xFu;
+                    uint ip = ps2.Iop.Pc & ~0xFu;
+                    eeSamples![ep] = eeSamples.GetValueOrDefault(ep) + 1;
+                    iopSamples![ip] = iopSamples.GetValueOrDefault(ip) + 1;
+                }
+            }
+        }
+        else
+        {
+            executed = ps2.RunInstructions(maxSteps);
+        }
         sw.Stop();
 
         double mips = sw.Elapsed.TotalSeconds > 0 ? (executed / sw.Elapsed.TotalSeconds) / 1_000_000.0 : 0;
@@ -144,6 +169,16 @@ internal static class Program
                 uint a = (uint)(ps2.Iop.Pc + off);
                 Console.WriteLine($"    {(off == 0 ? ">" : " ")} {a:X8}: {ps2.IopBus.Read32(a):X8}  {EeDisassembler.Disassemble(a, ps2.IopBus.Read32(a))}");
             }
+        }
+        if (hotspots)
+        {
+            Console.WriteLine("  Top EE PCs (final third):");
+            foreach (var kv in eeSamples!.OrderByDescending(k => k.Value).Take(8))
+                Console.WriteLine($"    0x{kv.Key:X8}: {kv.Value} samples");
+            Console.WriteLine("  Top IOP PCs (final third):");
+            foreach (var kv in iopSamples!.OrderByDescending(k => k.Value).Take(8))
+                Console.WriteLine($"    0x{kv.Key:X8}: {kv.Value} samples");
+            Console.WriteLine($"  GS CSR=0x{(ps2.Gs as EutherEmotion.Core.Video.SoftwareGsRenderer)?.Csr:X} IMR=0x{(ps2.Gs as EutherEmotion.Core.Video.SoftwareGsRenderer)?.Imr:X}");
         }
         if (dumpPpm != null)
         {

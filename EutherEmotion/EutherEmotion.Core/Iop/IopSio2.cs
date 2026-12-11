@@ -24,6 +24,9 @@ public sealed class IopSio2
     private bool _configMode;
     private bool _analogMode = true;
 
+    public bool HasOutput => _fifoOut.Count > 0;
+    public Action? OnTransferComplete { get; set; }
+
     public IopSio2(Action<int> raiseIrq)
     {
         _raiseIrq = raiseIrq;
@@ -123,6 +126,7 @@ public sealed class IopSio2
                 if ((value & 1u) != 0) // Start transfer
                 {
                     ProcessTransfer();
+                    OnTransferComplete?.Invoke();
                     _raiseIrq(17);
                 }
                 break;
