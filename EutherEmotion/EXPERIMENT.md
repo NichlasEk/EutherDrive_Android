@@ -170,3 +170,40 @@ CPU-optimeringarna räknar endast hela tomma varv inom aktuellt tidssteg.
 De jämförs mot enkelstegning i testsviten. Blockfyllning jämförs mot
 pixelvis rendering av hela VRAM med mask, klippning och adressomslag.
 31 av 31 tester passerade i Release.
+
+## 2026-12-11 — Gradius V passerar spelarvalet
+
+Före ändringen stannade VU1 på 152 051 XGKICK från 8 till 14 miljarder
+EE-instruktioner. IOP väntade vid 0x9B320 på att ENVX för röst 0
+(0xBF90000A) skulle lämna noll. SPU2 läste tidigare ett lagrat registervärde
+och mixern kördes bara från RunFrame.
+
+SPU2 uppdaterar nu ljud och ADSR en gång per 6 144 emulerade EE-cykler.
+Ljudutgången läser de senaste 800 stereoparen. Sista ADPCM-blocket spelas
+klart och ett tonhöjdssteg som passerar blockgränsen behåller sitt överskott.
+Tidsförloppet är en approximation, särskilt vid de långsammaste hastigheterna.
+Referenser för register och volymkurvor är [PCSX2:s registerkarta](https://raw.githubusercontent.com/PCSX2/pcsx2/master/pcsx2/SPU2/regs.h),
+[PCSX2:s ADSR](https://raw.githubusercontent.com/PCSX2/pcsx2/master/pcsx2/SPU2/ADSR.cpp)
+och [PSX-SPX](https://psx-spx.consoledev.net/soundprocessingunitspu/).
+
+Kör kommandot ovan med `--steps 11000000000` och lägg till
+`--capture 11000000000 /tmp/ee11.ppm`. Med ordinarie mjukvarurenderare
+och EE-tolken gav det följande resultat.
+
+| Miljarder EE-instruktioner | XGKICK | Bild |
+|---|---:|---|
+| 8 | 172 970 | Spelarval med fyra alternativ |
+| 9 | 219 917 | NOW LOADING |
+| 10 | 266 307 | Poängräknare och utrustningsrad över stora färgfält |
+| 11 | 809 812 | Felritade polygoner och ränder över spelplanen |
+
+VU1 nådde aldrig instruktionsgränsen vid mätpunkterna. Körningen tog
+184,27 s och slutade med Halted=0. Spelbarhet och realtid återstår att visa.
+
+34 av 34 tester passerade i Release, inklusive oberoende SPU-kärnor,
+ENVX mellan bildrutor, en enda ljudklocka i RunFrame och sista ADPCM-blocket.
+EutherDrive.UI byggde med 504 varningar och 0 fel. UI och headless hade
+identiska EutherEmotion.Core.dll. En separat körning via Ps2Adapter visade
+spelarvalet vid bildruta 1 600 och gav 1 600 PCM-värden per bildruta
+(48 kHz stereo) med mätbar signal. Ljudkvalitet och fysisk handkontroll
+har inte testats.

@@ -336,6 +336,9 @@ internal static unsafe class Program
         Run("VU1 branch and end delay slots, ITOF4, FTOI4 and MTIR", TestVuDelayAndConversion);
         Run("VU1 micro-mode XGKICK -> GIF PATH1 -> GS scanout", TestVu1XgKick);
         Run("HardwareGsRenderer GPU triangle/sprite batching", TestHardwareGsBatcher);
+        Run("SPU2 cycle-driven ENVX, key off and retrigger", TestSpuEnvelope);
+        Run("SPU2 one audio period per RunFrame", TestSpuFrameClock);
+        Run("SPU2 final ADPCM block and audio history", TestSpuHistory);
         Run("SPU2 48-voice PS-ADPCM decoder & stereo mixer", TestSpu2Adpcm);
         Run("SIO2 DualShock 2 Port 0 controller protocol", TestDualShock2Sio2);
         Run("EE IL-JIT Dynarec equivalence vs Interpreter", TestEeJitEquivalence);
@@ -718,6 +721,76 @@ internal static unsafe class Program
         AssertEq(hwGs.TotalBatchedTriangles, 2L, "HardwareGS sprite -> 2 GPU triangles");
         hwGs.Flush();
         AssertEq(flushedVerts, 6, "HardwareGS flushed 6 vertices");
+    }
+
+    private static void TestSpuEnvelope()
+    {
+        using var ps2 = new Ps2System { UseJit = false };
+        ps2.Ee.Reset(0x100000);
+        ps2.Bus.Write32(0x100000, 0x1000FFFF); // idle loop
+        var spu = ps2.IopBus.Spu2;
+        const uint core = 0x1F900400;
+        const uint env = core + 10;
+        const int tick = (int)(EventScheduler.EeClockHz / Core.Iop.IopSpu2.SampleRate);
+        spu.Write16(core + 6, 12 << 10); // one attack step per two samples
+        spu.Write16(core + 0x1A0, 1);
+        ps2.RunInstructions(2 * tick - 1);
+        AssertEq(spu.Read16(env), (ushort)0, "Before first attack step");
+        ps2.RunInstructions(1);
+        AssertEq(spu.Read16(env), (ushort)7, "ENVX advances without a host audio request");
+        AssertEq(spu.Read16(env - 0x400), (ushort)0, "Independent SPU cores");
+        spu.Write16(core + 0x1A4, 1);
+        AssertEq(spu.Read16(env), (ushort)7, "Key off starts release");
+        ps2.RunInstructions(tick);
+        AssertEq(spu.Read16(env), (ushort)0, "Release reaches silence");
+        spu.Write16(core + 6, 0);
+        spu.Write16(core + 0x1A0, 1);
+        ps2.RunInstructions(3 * tick);
+        AssertEq(spu.Read16(env), (ushort)32767, "Attack saturates");
+        ps2.RunInstructions(tick);
+        AssertEq(spu.Read16(env), (ushort)16383, "Exponential decay");
+        spu.Write16(core + 0x1A0, 1);
+        AssertEq(spu.Read16(env), (ushort)0, "Retrigger resets envelope");
+    }
+
+    private static void TestSpuFrameClock()
+    {
+        using var ps2 = new Ps2System { UseJit = false };
+        ps2.Ee.Reset(0x100000);
+        ps2.Bus.Write32(0x100000, 0x1000FFFF);
+        var spu = ps2.IopBus.Spu2;
+        const uint core = 0x1F900000;
+        spu.Write16(core + 6, 11 << 10); // +7 per sample
+        spu.Write16(core + 0x1A0, 1);
+        for (int frame = 1; frame <= 2; frame++)
+        {
+            ps2.RunFrame();
+            AssertEq(spu.Read16(core + 10), (ushort)(frame * 800 * 7), "Single clock for frame and instruction runs");
+        }
+    }
+
+    private static void TestSpuHistory()
+    {
+        var spu = new Core.Iop.IopSpu2();
+        const uint core = 0x1F900000;
+        spu.SoundRam[1] = 1; // final block without repeat
+        spu.SoundRam.Slice(2, 14).Fill(0x11);
+        spu.Write16(core, 0x3FFF);
+        spu.Write16(core + 4, 0x1000);
+        spu.Write16(core + 0x1A0, 1);
+        spu.GenerateFrame();
+        var frame = spu.GetAudioBuffer(out _, out _).ToArray();
+        for (int i = 0; i < frame.Length / 2; i++)
+        {
+            Assert((frame[2 * i] > 0) == (i < 28), $"Final ADPCM sample {i}");
+            AssertEq(frame[2 * i + 1], (short)0, "Right channel muted");
+        }
+        AssertEq(spu.Read16(core + 10), (ushort)0, "Stopped voice");
+        Assert(spu.GetAudioBuffer(out _, out _).SequenceEqual(frame), "Reading audio does not advance time");
+        spu.AdvanceCycles(6144);
+        Assert(spu.GetAudioBuffer(out _, out _)[..^2].SequenceEqual(frame.AsSpan(2)), "Circular history");
+        spu.Reset();
+        Assert(!spu.GetAudioBuffer(out _, out _).ContainsAnyExcept((short)0), "Reset clears audio");
     }
 
     private static void TestSpu2Adpcm()

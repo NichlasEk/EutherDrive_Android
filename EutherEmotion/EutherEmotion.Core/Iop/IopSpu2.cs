@@ -16,9 +16,15 @@ public sealed class IopSpu2
     private static readonly int[] FilterPos = [0, 60, 115, 98, 122];
     private static readonly int[] FilterNeg = [0, 0, -52, -55, -60];
 
+    private enum Phase { Attack, Decay, Sustain, Release }
+
     private struct Voice
     {
         public bool Active;
+        public Phase Phase;
+        public ushort Adsr1, Adsr2;
+        public int Level, Counter;
+        public bool EndAfterBlock;
         public uint StartAddr;   // byte address in 2 MB SPU2 RAM
         public uint LoopAddr;
         public uint CurAddr;
@@ -35,6 +41,9 @@ public sealed class IopSpu2
     private readonly ushort[] _regs = new ushort[0x400];
     private readonly byte[] _ram = new byte[SoundRamSize];
     private readonly short[] _audioBuffer = new short[SamplesPerFrame * Channels];
+    private readonly short[] _history = new short[SamplesPerFrame * Channels];
+    private int _writePos;
+    private int _cycles;
     private readonly Voice[] _voices = new Voice[48];
 
     private readonly uint[] _tsa = new uint[2];
@@ -53,6 +62,8 @@ public sealed class IopSpu2
         Array.Clear(_regs);
         Array.Clear(_ram);
         Array.Clear(_audioBuffer);
+        Array.Clear(_history);
+        _writePos = _cycles = 0;
         _tsa[0] = _tsa[1] = 0;
         _attr[0] = _attr[1] = 0;
         for (int i = 0; i < 48; i++)
@@ -68,6 +79,9 @@ public sealed class IopSpu2
         uint off = (paddr - 0x1F90_0000u) & 0x7FEu;
         int core = off >= 0x400u ? 1 : 0;
         uint reg = off & 0x3FEu;
+
+        if (reg < 0x180 && (reg & 15) == 10)
+            return (ushort)_voices[core * 24 + (reg >> 4)].Level;
 
         if (reg == 0x344u) // STATX: bit 7 (0x0080) = 1 means DMA transfer ready!
             return (ushort)((_attr[core] & 0x3Fu) | 0x0080u);
@@ -93,6 +107,9 @@ public sealed class IopSpu2
                 case 0x0: v.VolL = (short)(value << 1); break;
                 case 0x2: v.VolR = (short)(value << 1); break;
                 case 0x4: v.Pitch = value; break;
+                case 0x6: v.Adsr1 = value; break;
+                case 0x8: v.Adsr2 = value; break;
+                case 0xA: v.Level = value & 0x7FFF; break;
             }
             return;
         }
@@ -150,6 +167,9 @@ public sealed class IopSpu2
             if ((mask & (1 << i)) == 0) continue;
             ref var v = ref _voices[core * 24 + startVoice + i];
             v.Active = true;
+            v.EndAfterBlock = false;
+            v.Phase = Phase.Attack;
+            v.Level = v.Counter = 0;
             v.CurAddr = v.StartAddr & (SoundRamSize - 16u);
             v.PitchCounter = 0;
             v.SampleIndex = 28; // Force decode of first block
@@ -163,49 +183,112 @@ public sealed class IopSpu2
         for (int i = 0; i < count; i++)
         {
             if ((mask & (1 << i)) == 0) continue;
-            _voices[core * 24 + startVoice + i].Active = false;
+            ref var v = ref _voices[core * 24 + startVoice + i];
+            if (v.Active && v.Phase != Phase.Release)
+            {
+                v.Phase = Phase.Release;
+                v.Counter = 0;
+            }
+        }
+    }
+
+    private static void TickEnvelope(ref Voice v)
+    {
+        int shift, step;
+        bool exponential;
+        switch (v.Phase)
+        {
+            case Phase.Attack:
+                shift = (v.Adsr1 >> 10) & 31;
+                step = 7 - ((v.Adsr1 >> 8) & 3);
+                exponential = (v.Adsr1 & 0x8000) != 0;
+                break;
+            case Phase.Decay:
+                shift = (v.Adsr1 >> 4) & 15;
+                step = -8;
+                exponential = true;
+                break;
+            case Phase.Sustain:
+                shift = (v.Adsr2 >> 8) & 31;
+                step = 7 - ((v.Adsr2 >> 6) & 3);
+                if ((v.Adsr2 & 0x4000) != 0) step = ~step;
+                exponential = (v.Adsr2 & 0x8000) != 0;
+                break;
+            default:
+                shift = v.Adsr2 & 31;
+                step = -8;
+                exponential = (v.Adsr2 & 32) != 0;
+                break;
+        }
+
+        int interval = 1 << Math.Max(0, shift - 11);
+        step <<= Math.Max(0, 11 - shift);
+        if (exponential)
+        {
+            if (step < 0) step = (step * v.Level) >> 15;
+            else if (v.Level > 0x6000) interval *= 4;
+        }
+        if (++v.Counter < interval) return;
+        v.Counter = 0;
+        v.Level = Math.Clamp(v.Level + step, 0, 0x7FFF);
+        if (v.Phase == Phase.Attack && v.Level == 0x7FFF)
+            v.Phase = Phase.Decay;
+        else if (v.Phase == Phase.Decay && v.Level <= ((v.Adsr1 & 15) + 1) * 2048)
+            v.Phase = Phase.Sustain;
+        else if (v.Phase == Phase.Release && v.Level == 0)
+            v.Active = false;
+    }
+
+    // Advance independently of display and host audio requests. A guest may
+    // poll ENVX between frames while waiting for a newly keyed voice.
+    public void AdvanceCycles(int cycles)
+    {
+        const int cyclesPerSample = (int)(Scheduler.EventScheduler.EeClockHz / SampleRate);
+        _cycles += cycles;
+        while (_cycles >= cyclesPerSample)
+        {
+            _cycles -= cyclesPerSample;
+            MixSample();
         }
     }
 
     public void GenerateFrame()
     {
-        Array.Clear(_audioBuffer);
-
-        for (int s = 0; s < SamplesPerFrame; s++)
-        {
-            int mixL = 0;
-            int mixR = 0;
-
-            for (int i = 0; i < 48; i++)
-            {
-                ref var v = ref _voices[i];
-                if (!v.Active) continue;
-
-                if (v.SampleIndex >= 28)
-                {
-                    if (!DecodeNextAdpcmBlock(ref v))
-                        continue;
-                }
-
-                int sample = v.Decoded[v.SampleIndex];
-                mixL += (sample * v.VolL) >> 15;
-                mixR += (sample * v.VolR) >> 15;
-
-                uint step = Math.Min((uint)v.Pitch, 0x4000u);
-                v.PitchCounter += step;
-                while (v.PitchCounter >= 0x1000u)
-                {
-                    v.PitchCounter -= 0x1000u;
-                    v.SampleIndex++;
-                }
-            }
-
-            _audioBuffer[s * 2] = (short)Math.Clamp(mixL, short.MinValue, short.MaxValue);
-            _audioBuffer[s * 2 + 1] = (short)Math.Clamp(mixR, short.MinValue, short.MaxValue);
-        }
+        for (int i = 0; i < SamplesPerFrame; i++) MixSample();
     }
 
-    private bool DecodeNextAdpcmBlock(ref Voice v)
+    private void MixSample()
+    {
+        int mixL = 0, mixR = 0;
+        foreach (ref var v in _voices.AsSpan())
+        {
+            if (!v.Active) continue;
+            if (v.SampleIndex >= 28)
+            {
+                if (v.EndAfterBlock)
+                {
+                    v.Active = false;
+                    v.Level = 0;
+                    continue;
+                }
+                DecodeNextAdpcmBlock(ref v);
+            }
+            TickEnvelope(ref v);
+            int sample = (v.Decoded[v.SampleIndex] * v.Level) >> 15;
+            mixL += (sample * v.VolL) >> 15;
+            mixR += (sample * v.VolR) >> 15;
+
+            v.PitchCounter += Math.Min((uint)v.Pitch, 0x4000u);
+            v.SampleIndex += (int)(v.PitchCounter >> 12);
+            v.PitchCounter &= 0xFFF;
+        }
+
+        _history[_writePos++] = (short)Math.Clamp(mixL, short.MinValue, short.MaxValue);
+        _history[_writePos++] = (short)Math.Clamp(mixR, short.MinValue, short.MaxValue);
+        if (_writePos == _history.Length) _writePos = 0;
+    }
+
+    private void DecodeNextAdpcmBlock(ref Voice v)
     {
         uint addr = v.CurAddr & (SoundRamSize - 16u);
         byte header = _ram[addr];
@@ -241,7 +324,7 @@ public sealed class IopSpu2
             }
         }
 
-        v.SampleIndex = 0;
+        v.SampleIndex -= 28;
         v.CurAddr = (addr + 16u) & (SoundRamSize - 16u);
 
         if ((flags & 1) != 0) // Loop end flag
@@ -249,10 +332,8 @@ public sealed class IopSpu2
             if ((flags & 2) != 0) // Repeat
                 v.CurAddr = v.LoopAddr & (SoundRamSize - 16u);
             else
-                v.Active = false;
+                v.EndAfterBlock = true;
         }
-
-        return true;
     }
 
     public void DmaWriteFromIop(int core, ReadOnlySpan<byte> data)
@@ -282,6 +363,8 @@ public sealed class IopSpu2
     {
         sampleRate = SampleRate;
         channels = Channels;
+        _history.AsSpan(_writePos).CopyTo(_audioBuffer);
+        _history.AsSpan(0, _writePos).CopyTo(_audioBuffer.AsSpan(_history.Length - _writePos));
         return _audioBuffer;
     }
 }

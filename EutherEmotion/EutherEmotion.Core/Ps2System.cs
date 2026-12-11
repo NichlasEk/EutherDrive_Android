@@ -234,6 +234,7 @@ public sealed class Ps2System : IDisposable
                 }
             }
 
+            IopBus.Spu2.AdvanceCycles(ran);
             CheckEeInterrupts();
         }
         return total;
@@ -249,8 +250,6 @@ public sealed class Ps2System : IDisposable
             if (slice <= 0) slice = 1;
             RunInstructions(slice);
         }
-        // Generate 48 kHz stereo SPU2 audio frame (VBlank IRQs are driven by Scheduler)
-        IopBus.Spu2.GenerateFrame();
     }
 
     private unsafe void CheckEeInterrupts()

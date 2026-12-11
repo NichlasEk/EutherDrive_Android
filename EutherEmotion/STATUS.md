@@ -2,14 +2,14 @@
 
 **Senast uppdaterad:** 2026-12-11  
 **Branch:** `main`  
-**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **31/31** enhetstester gröna.
+**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **34/34** enhetstester gröna.
 
 ---
 
 ## Verifierade milstolpar
 
 - **PS2 BIOS (`ps2-0160a-20010427.bin`):** Bootar hela Sony-kerneln, initierar 32 MB RDRAM, TLB/KSEG3, IOP, SIF, SPU2, CDVD och startar `OSDSYS` med **ren, korrekt 4:3-bild live i `EutherDrive.UI`** ("Sony Computer Entertainment" + glödande ljuspunkter med korrekt interlace-scanout och `ALPHA_1/2`-blending).
-- **Gradius V (SLUS_207.12)** visar minneskortsdialogen i 640×448 med EE-tolken. Simulerat vänster och kryss väljer Yes och tar spelet vidare till Konami-loggan. Testet använder en ISO med 2048 byte per sektor och amerikansk BIOS 0160a från 2001-04-27. Se [körprotokollet](EXPERIMENT.md) för begränsningar och reproduktion.
+- **Gradius V (SLUS_207.12)** visar minneskortsdialogen i 640×448 med EE-tolken. Med skriptad handkontroll går det att passera titelskärmen, huvudmenyn och spelarvalet. Första banans poängräknare och utrustningsrad syns, men stora felritade polygoner täcker spelplanen. Testet använder en ISO med 2048 byte per sektor och amerikansk BIOS 0160a från 2001-04-27. Se [körprotokollet](EXPERIMENT.md) för begränsningar och reproduktion.
 - **EutherDrive-integration:** `Ps2Adapter` är kopplad i `EutherDrive.Core` och `EutherDrive.UI` med stöd för `.elf`, `.iso` (med automatisk BIOS-detektering) och 4 MB PS2 BIOS `.bin`.
 
 ---
@@ -23,15 +23,15 @@
 | **VU0 (COP2) & VU1** | Fungerande | `EutherEmotion.Core/Cpu/Vu0State.cs` (komplett 3D-matte: `VMULA`/`VMADDA`/`VMSUBA`, `VFTOI`/`VITOF`, `VDIV`/`VSQRT`/`VRSQRT`, `VOPMULA`/`VOPMSUB`, `VCLIPw`), `Vu1Unit.cs` (VLIW micro-mode + `XGKICK` -> GIF PATH1). |
 | **Minne, Bus, DMAC, VIF, SIF** | Fungerande | `EeMemory.cs` (32 MB RDRAM, 16 KB Scratchpad, 4 MB BIOS, 2 MB IOP RAM, 4 KB fastmem + TLB KSEG3-mappning), `EeBus.cs`, `EeDmac.cs` (10 kanaler, chain mode, 64-bit `TTE=1`), `VifUnit.cs`, `SifController.cs`, `MchController.cs`. |
 | **GIF & GS (Software + Hardware-gränssnitt)** | Fungerande | `GifController.cs` (`PACKED`/`REGLIST`/`IMAGE`), `SoftwareGsRenderer.cs` (4 MB VRAM, `SMODE2`/`DISPLAY`/`DISPFB` interlace-scanout, `FBMSK`, `ALPHA_1/2`, `TEST_1/2` alpha- & Z-test, `ZBUF_1/2`, `PSMT8`/`PSMT4` CLUT-paletter, `PSMCT16`/`24`/`32`, `BITBLTBUF`/`HWREG`, `ST`/`UV`-texturer, `OnVBlank` `VSINT`/`FIELD` + `FINISH`/`SIGNAL` IRQ), `HardwareGsRenderer.cs` (GPU-batcher förberedd för OpenGL/Vulkan). |
-| **IOP, CDVD, SIO2, SPU2** | Fungerande | `IopCpu.cs` (R3000A), `IopBus.cs` (INTC, DMAC CDVD/SPU2/SIF0/SIF1), `IopTimers.cs`, `IopCdvd.cs` (`ReadCD`/`ReadDVD` + DMA ch3 + `ReadRTC`), `IopSio2.cs` (DualShock 2 Port 0), `IopSpu2.cs` (2 MB Sound RAM, 48-rösters PS-ADPCM + 48 kHz stereomixer). |
-| **Loaders & CLI** | Fungerande | `ElfLoader.cs`, `Iso9660Disc.cs` (2048/2352-byte sektorer + `SYSTEM.CNF`), `EutherEmotion.Headless` (`--bios`, `--iso`, `--elf`, `--steps`, `--no-jit`, `--dump-ppm`, `--bench`). |
+| **IOP, CDVD, SIO2, SPU2** | Fungerande | `IopCpu.cs` (R3000A), `IopBus.cs` (INTC, DMAC CDVD/SPU2/SIF0/SIF1), `IopTimers.cs`, `IopCdvd.cs` (`ReadCD`/`ReadDVD` + DMA ch3 + `ReadRTC`), `IopSio2.cs` (DualShock 2 Port 0), `IopSpu2.cs` (2 MB Sound RAM, 48-rösters PS-ADPCM, klockstyrd ADSR/ENVX och 48 kHz stereomixer). |
+| **Loaders & CLI** | Fungerande | `ElfLoader.cs`, `Iso9660Disc.cs` (2048/2352-byte sektorer + `SYSTEM.CNF`), `EutherEmotion.Headless` (`--bios`, `--iso`, `--elf`, `--steps`, `--no-jit`, `--dump-ppm`, `--pad`, `--capture`, `--bench`). |
 
 ---
 
 ## Nästa steg (när vi fortsätter)
 
 1. **Gradius V och GS**
-   Titelskärm och huvudmeny visas. Utred väntan vid SELECT PLAYER efter Game Start. Se [senaste körningarna](EXPERIMENT.md).
+   Spåra den första felritade triangeln efter NOW LOADING från VU1 via GIF till GS. Kontrollera hörnkoordinater, klippning och djupvärden. Se [senaste körningarna](EXPERIMENT.md).
    Sidlayouten för PSMCT32, PSMCT16, PSMCT16S, PSMT8 och PSMT4 har kontrollerats.
    Paletthantering, perspektivkorrektion och full VU-pipelining återstår.
 2. **Prestanda & JIT:**
