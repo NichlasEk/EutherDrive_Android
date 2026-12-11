@@ -38,12 +38,13 @@ public sealed class SoftwareGsRenderer : IGsRenderer
     private readonly uint[] _fbBase = new uint[2];
     private readonly int[] _fbWidth = [640, 640];
     private readonly uint[] _fbPsm = new uint[2];
+    private readonly uint[] _fbMask = new uint[2];
     private readonly uint[] _texBase = new uint[2];
     private readonly int[] _texWidth = [64, 64];
     private readonly int[] _texHeight = [64, 64];
     private readonly int[] _texBufWidth = [64, 64];
     private readonly uint[] _texPsm = new uint[2];
-    private readonly ulong[] _alphaReg = new ulong[2];
+    private readonly ulong[] _alphaReg = [0x44, 0x44];
     private readonly int[] _xyOffX = new int[2];     // 12.4 fixed point
     private readonly int[] _xyOffY = new int[2];
     private readonly int[] _scax0 = [0, 0];
@@ -98,6 +99,8 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         _fbBase[0] = _fbBase[1] = 0;
         _fbWidth[0] = _fbWidth[1] = 640;
         _fbPsm[0] = _fbPsm[1] = 0;
+        _fbMask[0] = _fbMask[1] = 0;
+        _alphaReg[0] = _alphaReg[1] = 0x44; // Default (Cs - Cd) * As + Cd
         _xyOffX[0] = _xyOffX[1] = 0;
         _xyOffY[0] = _xyOffY[1] = 0;
         _scax0[0] = _scax0[1] = 0;
@@ -251,6 +254,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
                 int fbw = (int)((value >> 16) & 0x3Fu) * 64;
                 _fbWidth[ctx] = fbw > 0 ? fbw : 640;
                 _fbPsm[ctx] = (uint)((value >> 24) & 0x3Fu);
+                _fbMask[ctx] = (uint)(value >> 32);
                 break;
             }
 
@@ -430,9 +434,9 @@ public sealed class SoftwareGsRenderer : IGsRenderer
                 }
 
                 if (alphaBlend)
-                    srcRgba = BlendAlpha(ReadVramPixel32(baseAddr, width, x, y), srcRgba);
+                    srcRgba = BlendAlpha(ctx, ReadVramPixel32(baseAddr, width, x, y), srcRgba);
 
-                WriteVramPixel32(baseAddr, width, x, y, srcRgba);
+                WriteFramePixel32(ctx, baseAddr, width, x, y, srcRgba);
             }
         }
     }
@@ -453,14 +457,48 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         return (uint)(_vram[byteOff] | (_vram[byteOff + 1] << 8) | (_vram[byteOff + 2] << 16) | (_vram[byteOff + 3] << 24));
     }
 
-    private static uint BlendAlpha(uint dst, uint src)
+    private uint BlendAlpha(int ctx, uint dst, uint src)
     {
-        int a = Math.Min(128, (int)((src >> 24) & 0xFFu)); // PS2 0x80 = 1.0 alpha
-        int invA = 128 - a;
-        byte r = (byte)((((src & 0xFF) * a) + ((dst & 0xFF) * invA)) >> 7);
-        byte g = (byte)(((((src >> 8) & 0xFF) * a) + (((dst >> 8) & 0xFF) * invA)) >> 7);
-        byte b = (byte)(((((src >> 16) & 0xFF) * a) + (((dst >> 16) & 0xFF) * invA)) >> 7);
-        return PackRgba(r, g, b, 0x80);
+        ulong alphaReg = _alphaReg[ctx];
+        int aSel = (int)(alphaReg & 3ul);
+        int bSel = (int)((alphaReg >> 2) & 3ul);
+        int cSel = (int)((alphaReg >> 4) & 3ul);
+        int dSel = (int)((alphaReg >> 6) & 3ul);
+        int fix = (int)((alphaReg >> 32) & 0xFFul);
+
+        int sr = (int)(src & 0xFFu);
+        int sg = (int)((src >> 8) & 0xFFu);
+        int sb = (int)((src >> 16) & 0xFFu);
+        int sa = (int)((src >> 24) & 0xFFu);
+
+        int dr = (int)(dst & 0xFFu);
+        int dg = (int)((dst >> 8) & 0xFFu);
+        int db = (int)((dst >> 16) & 0xFFu);
+        int da = (int)((dst >> 24) & 0xFFu);
+
+        int cVal = cSel switch
+        {
+            0 => sa,
+            1 => da,
+            _ => fix
+        };
+
+        int ar = aSel == 0 ? sr : aSel == 1 ? dr : 0;
+        int ag = aSel == 0 ? sg : aSel == 1 ? dg : 0;
+        int ab = aSel == 0 ? sb : aSel == 1 ? db : 0;
+
+        int br = bSel == 0 ? sr : bSel == 1 ? dr : 0;
+        int bg = bSel == 0 ? sg : bSel == 1 ? dg : 0;
+        int bb = bSel == 0 ? sb : bSel == 1 ? db : 0;
+
+        int rr = dSel == 0 ? sr : dSel == 1 ? dr : 0;
+        int rg = dSel == 0 ? sg : dSel == 1 ? dg : 0;
+        int rb = dSel == 0 ? sb : dSel == 1 ? db : 0;
+
+        byte outR = (byte)Math.Clamp((((ar - br) * cVal) >> 7) + rr, 0, 255);
+        byte outG = (byte)Math.Clamp((((ag - bg) * cVal) >> 7) + rg, 0, 255);
+        byte outB = (byte)Math.Clamp((((ab - bb) * cVal) >> 7) + rb, 0, 255);
+        return PackRgba(outR, outG, outB, (byte)sa);
     }
 
     private void DrawLine(int ctx, Vertex v0, Vertex v1)
@@ -539,9 +577,9 @@ public sealed class SoftwareGsRenderer : IGsRenderer
                 }
 
                 if (alphaBlend)
-                    srcRgba = BlendAlpha(ReadVramPixel32(baseAddr, width, x, y), srcRgba);
+                    srcRgba = BlendAlpha(ctx, ReadVramPixel32(baseAddr, width, x, y), srcRgba);
 
-                WriteVramPixel32(baseAddr, width, x, y, srcRgba);
+                WriteFramePixel32(ctx, baseAddr, width, x, y, srcRgba);
             }
         }
     }
@@ -555,7 +593,20 @@ public sealed class SoftwareGsRenderer : IGsRenderer
     {
         if (x < _scax0[ctx] || x > _scax1[ctx] || y < _scay0[ctx] || y > _scay1[ctx])
             return;
-        WriteVramPixel32(_fbBase[ctx], _fbWidth[ctx], x, y, PackRgba(r, g, b, a));
+        WriteFramePixel32(ctx, _fbBase[ctx], _fbWidth[ctx], x, y, PackRgba(r, g, b, a));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void WriteFramePixel32(int ctx, uint baseAddr, int stridePixels, int x, int y, uint rgba)
+    {
+        uint mask = _fbMask[ctx];
+        if (mask == 0xFFFF_FFFFu) return;
+        if (mask != 0)
+        {
+            uint dst = ReadVramPixel32(baseAddr, stridePixels, x, y);
+            rgba = (dst & mask) | (rgba & ~mask);
+        }
+        WriteVramPixel32(baseAddr, stridePixels, x, y, rgba);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -594,7 +645,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
                 else texNonZero++;
             }
         }
-        return $"PMODE=0x{Pmode:X} DISPFB1=0x{DispFb1:X} DISPFB2=0x{DispFb2:X} FB0(base=0x{_fbBase[0]:X},w={_fbWidth[0]},psm={_fbPsm[0]}) OFF0=({_xyOffX[0]>>4},{_xyOffY[0]>>4}) SC0=({_scax0[0]}..{_scax1[0]},{_scay0[0]}..{_scay1[0]}) FB_px={fbNonZero} TEX_px={texNonZero} LastPrim=0x{_prim:X}(type={_prim&7},tme={(_prim>>4)&1},abe={(_prim>>6)&1},texPsm=0x{_texPsm[0]:X}) LastV=({_vQueue[0].X},{_vQueue[0].Y},rgb={_vQueue[0].R:X2}{_vQueue[0].G:X2}{_vQueue[0].B:X2})";
+        return $"PMODE=0x{Pmode:X} SMODE2=0x{Smode2:X} DISPFB1=0x{DispFb1:X} DISP1=0x{Display1:X} DISPFB2=0x{DispFb2:X} DISP2=0x{Display2:X} FB0(base=0x{_fbBase[0]:X},w={_fbWidth[0]},psm={_fbPsm[0]},msk=0x{_fbMask[0]:X}) OFF0=({_xyOffX[0]>>4},{_xyOffY[0]>>4}) SC0=({_scax0[0]}..{_scax1[0]},{_scay0[0]}..{_scay1[0]}) FB_px={fbNonZero} TEX_px={texNonZero} LastPrim=0x{_prim:X}(type={_prim&7},tme={(_prim>>4)&1},abe={(_prim>>6)&1},texPsm=0x{_texPsm[0]:X})";
     }
 
     public ReadOnlySpan<byte> GetFrameBufferBgra32(out int width, out int height, out int stride)
@@ -607,10 +658,13 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         bool en1 = (Pmode & 1ul) != 0;
         bool en2 = (Pmode & 2ul) != 0;
         ulong dispFb = en2 ? DispFb2 : DispFb1;
+        ulong display = en2 ? Display2 : Display1;
 
         uint baseAddr = (uint)(dispFb & 0x1FFu) * 8192u;
         int fbw = (int)((dispFb >> 9) & 0x3Fu) * 64;
         if (fbw <= 0) fbw = _fbWidth[0];
+        int dbx = (int)((dispFb >> 32) & 0x7FFu);
+        int dby = (int)((dispFb >> 43) & 0x7FFu);
 
         if (!en1 && !en2 && PrimitivesDrawn == 0)
         {
@@ -628,12 +682,33 @@ public sealed class SoftwareGsRenderer : IGsRenderer
             return _frameBuffer;
         }
 
+        // Decode DISPLAY1/DISPLAY2 dimensions and SMODE2 interlace field/frame mode
+        int magh = (int)((display >> 23) & 0xFu) + 1;
+        int magv = (int)((display >> 27) & 0x3u) + 1;
+        int dw = (int)((display >> 32) & 0xFFFu);
+        int dh = (int)((display >> 44) & 0x7FFu);
+
+        int srcWidth = dw > 0 ? Math.Clamp((dw + 1) / magh, 64, 1280) : width;
+        int dispHeight = dh > 0 ? Math.Clamp((dh + 1) / magv, 64, 1024) : height;
+
+        bool interlace = (Smode2 & 1ul) != 0;
+        bool frameMode = (Smode2 & 2ul) != 0; // FFMD: 0 = FIELD (half-height VRAM), 1 = FRAME (full-height VRAM)
+        int srcHeight = (interlace && !frameMode && dispHeight > 256)
+            ? (dispHeight / 2)
+            : dispHeight;
+
+        // If scissor/rendering is strictly half-height (e.g. 640x224 field) while FFMD=1, honour active field height
+        if (interlace && srcHeight > 256 && _scay1[0] > 0 && _scay1[0] <= 256)
+            srcHeight = _scay1[0] + 1;
+
         for (int y = 0; y < height; y++)
         {
             int dstRow = y * stride;
+            int sy = dby + (y * srcHeight) / height;
             for (int x = 0; x < width; x++)
             {
-                uint src = (baseAddr + (uint)((y * fbw + x) * 4)) & (VramSize - 4u);
+                int sx = dbx + (x * srcWidth) / width;
+                uint src = (baseAddr + (uint)((sy * fbw + sx) * 4)) & (VramSize - 4u);
                 int dst = dstRow + x * 4;
                 _frameBuffer[dst] = _vram[src + 2];     // B
                 _frameBuffer[dst + 1] = _vram[src + 1]; // G
