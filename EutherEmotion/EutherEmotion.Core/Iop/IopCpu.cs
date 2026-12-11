@@ -17,6 +17,7 @@ public sealed class IopCpu
     public bool BranchPending;
     public bool InDelaySlot;
     public ulong InstructionsExecuted;
+    private bool _pcOverridden;
 
     public IopBus Bus { get; }
 
@@ -71,12 +72,13 @@ public sealed class IopCpu
         InDelaySlot = wasBranch;
         BranchPending = false;
         Pc = pc + 4;
+        _pcOverridden = false;
 
         // Cache-isolation check (IsC bit 16 of Status) — skip RAM writes when isolating cache
         Execute(pc, instr, (Cop0[12] & (1u << 16)) != 0);
         Gpr[0] = 0;
 
-        if (wasBranch)
+        if (wasBranch && !_pcOverridden)
             Pc = target;
 
         InDelaySlot = false;
@@ -91,6 +93,7 @@ public sealed class IopCpu
         Cop0[13] = (Cop0[13] & ~0x8000_007Cu) | (inDelaySlot ? 0x8000_0000u : 0u) | ((code & 0x1Fu) << 2);
         BranchPending = false;
         Pc = (status & (1u << 22)) != 0 ? 0xBFC0_0180u : 0x8000_0080u;
+        _pcOverridden = true;
     }
 
     private void Execute(uint pc, uint instr, bool isCacheIsolated)

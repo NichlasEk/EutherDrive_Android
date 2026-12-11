@@ -32,6 +32,7 @@ public sealed unsafe class EeInterpreter
     public Action? OnCacheFlush { get; set; }
 
     private readonly TlbEntry[] _tlb = new TlbEntry[48];
+    private bool _pcOverridden;
 
     public EeInterpreter(EeBus bus)
     {
@@ -75,6 +76,7 @@ public sealed unsafe class EeInterpreter
         State.BranchPending = 0;
         State.Pc = pc + 4;
         State.NextPc = pc + 8;
+        _pcOverridden = false;
 
         ExecuteInstruction(pc, instr);
 
@@ -84,7 +86,7 @@ public sealed unsafe class EeInterpreter
         State.Gpr[2] = 0;
         State.Gpr[3] = 0;
 
-        if (wasBranchPending)
+        if (wasBranchPending && !_pcOverridden)
         {
             State.Pc = branchTarget;
             State.NextPc = branchTarget + 4;
@@ -138,6 +140,7 @@ public sealed unsafe class EeInterpreter
         State.BranchPending = 0;
         State.Pc = vector;
         State.NextPc = vector + 4;
+        _pcOverridden = true;
     }
 
     private void ExecuteInstruction(uint pc, uint instr)
@@ -669,6 +672,7 @@ public sealed unsafe class EeInterpreter
                         }
                         State.NextPc = State.Pc + 4;
                         State.BranchPending = 0;
+                        _pcOverridden = true;
                         break;
                     }
                     case 0x38: // EI
