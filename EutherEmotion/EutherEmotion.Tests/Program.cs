@@ -12,6 +12,106 @@ internal static unsafe class Program
     private static int _passed;
     private static int _failed;
 
+    private static void TestIopIdle()
+    {
+        using var ps2 = new Ps2System();
+        var bus = ps2.IopBus;
+        var cpu = ps2.Iop;
+        var reference = new Core.Iop.IopCpu(bus);
+        const uint entry = 0x9000;
+        bus.Write32(entry, 0x08000000 | (entry >> 2));
+        bus.Write32(0x80, 0x08000020); // idle at the exception vector
+        bus.ICtrl = bus.IMask = 1;
+        foreach (bool interrupt in new[] { false, true })
+        foreach (uint delay in new[] { 0u, EncodeI(9, 8, 8, 1) })
+        {
+            bus.Write32(entry + 4, delay);
+            cpu.Reset();
+            reference.Reset();
+            cpu.Pc = reference.Pc = entry;
+            cpu.Cop0[12] = reference.Cop0[12] = 0x401;
+            for (int count = 1; count <= 64; count++)
+            {
+                bus.IStat = interrupt && count == 32 ? 1u : 0u;
+                for (int i = 0; i < count; i++) reference.Step();
+                cpu.RunBlock(count);
+                AssertEq(cpu.Pc, reference.Pc, "IOP PC");
+                AssertEq(cpu.InstructionsExecuted, reference.InstructionsExecuted, "IOP counter");
+                Assert(cpu.BranchPending == reference.BranchPending && cpu.BranchTarget == reference.BranchTarget,
+                    "IOP branch state");
+                Assert(cpu.Gpr.SequenceEqual(reference.Gpr) && cpu.Cop0.SequenceEqual(reference.Cop0), "IOP registers");
+            }
+        }
+    }
+
+    private static void TestIdleLoop()
+    {
+        using var ps2 = new Ps2System();
+        const uint entry = 0x00100000;
+        var cpu = ps2.Ee;
+        var reference = new EeInterpreter(ps2.Bus);
+        void Compare(int count)
+        {
+            EeState initial = cpu.State;
+            reference.State = initial;
+            for (int i = 0; i < count; i++) reference.Step();
+            AssertEq(cpu.RunBlock(count), count, "Instruction budget");
+            EeState actual = cpu.State, expected = reference.State;
+            Assert(new ReadOnlySpan<byte>(&actual, sizeof(EeState)).SequenceEqual(
+                new ReadOnlySpan<byte>(&expected, sizeof(EeState))), $"Idle loop at {initial.Pc:X8} budget {count}");
+        }
+
+        foreach (int padding in new[] { 0, 1, 6, 14, 16 })
+        {
+            uint branch = entry + (uint)padding * 4;
+            ps2.Bus.Write32(branch, 0x10000000u | (ushort)(-padding - 1));
+            cpu.Reset(entry);
+            cpu.State.Cop0[Cop0Reg.Count] = 0xFFFFFFC0;
+            for (int count = 1; count <= 270; count++) Compare(count);
+
+            // A non-idle delay slot and a changed loop body must be observed immediately.
+            ps2.Bus.Write32(branch + 4, EncodeI(9, 8, 8, 1));
+            Compare(256);
+            ps2.Bus.Write32(branch + 4, 0);
+            if (padding > 0)
+            {
+                ps2.Bus.Write32(entry, EncodeI(9, 9, 9, 1));
+                Compare(256);
+                ps2.Bus.Write32(entry, 0);
+            }
+            int events = 0;
+            cpu.TraceHook = (_, _) => events++;
+            Compare(256);
+            AssertEq(events, 256, "Trace sees every instruction");
+            cpu.TraceHook = null;
+            ps2.Bus.Write32(branch, 0);
+        }
+    }
+
+    private static void TestGsBlockFill()
+    {
+        using var blocks = new Core.Video.SoftwareGsRenderer();
+        using var scalar = new Core.Video.SoftwareGsRenderer();
+        foreach (uint mask in new uint[] { 0, 0xFF000000, 0x0001AA55, uint.MaxValue })
+        {
+            foreach (var gs in new[] { blocks, scalar })
+            {
+                gs.Reset();
+                new Random(111).NextBytes(gs.Vram);
+                // Start on the last page to exercise VRAM wrapping and clipping.
+                gs.WriteInternalRegister(0x4C, ((ulong)mask << 32) | (2ul << 16) | 511);
+                gs.WriteInternalRegister(0x40, (79ul << 16) | (39ul << 48));
+                gs.WriteInternalRegister(0, 6);
+                gs.WriteInternalRegister(1, 0x81125634);
+                // Force the scalar renderer through an always-passing alpha test.
+                gs.WriteInternalRegister(0x47, gs == scalar ? 3ul : 0ul);
+                gs.WriteInternalRegister(5, (8ul << 20) | (8ul << 4));
+                gs.WriteInternalRegister(5, (64ul << 20) | (128ul << 4));
+            }
+            Assert(blocks.Vram.SequenceEqual(scalar.Vram), $"Block fill mask {mask:X8}");
+        }
+    }
+
     private static void TestGsSharedEdge()
     {
         using var gs = new Core.Video.SoftwareGsRenderer();
@@ -214,8 +314,11 @@ internal static unsafe class Program
         Run("GS 16-bit FRAME, Z24 and RGB_ONLY", TestGsSurfaceFormats);
         Run("GS attribute selection with PRMODECONT", TestGsPrimMode);
         Run("GS translucent triangle strip owns shared edge once", TestGsSharedEdge);
+        Run("GS aligned block fills match individual pixels", TestGsBlockFill);
         Run("GS physical page, block and column addresses", TestGsLayout);
         Run("GS RGB24 stream and high indexed lanes", TestGsPackedTransfer);
+        Run("IOP self jump, delay slot and IRQ equivalence", TestIopIdle);
+        Run("EE idle loop batching matches single steps", TestIdleLoop);
         Run("EventScheduler ordering & cancel", TestScheduler);
         Run("EeMemory page-table mirrors & 128-bit access", TestMemoryAndBus);
         Run("R5900 ALU, 64-bit, MULT/MADD & PLZCW", TestR5900Alu);

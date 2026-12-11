@@ -1,3 +1,6 @@
+using System.Buffers.Binary;
+using System.Numerics;
+using System.Runtime.InteropServices;
 using System.Runtime.CompilerServices;
 
 namespace EutherEmotion.Core.Video;
@@ -550,6 +553,17 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         bool textured = (EffectivePrim & (1u << 4)) != 0;
         bool alphaBlend = (EffectivePrim & (1u << 6)) != 0;
 
+        // A PSMCT32 block contains exactly 8x8 pixels. Full blocks can be
+        // filled in physical order if no fragment test or depth write is needed.
+        ulong test = _testReg[ctx];
+        bool plainDepth = (test & 0x10000) == 0 || ((test & 0x70000) == 0x30000 && _zbufMask[ctx]);
+        if (!textured && !alphaBlend && _fbPsm[ctx] == 0 && (test & 0x4001) == 0 &&
+            plainDepth && ((x0 | y0 | x1 | y1) & 7) == 0 && BitConverter.IsLittleEndian)
+        {
+            FillBlocks(baseAddr, width, x0, y0, x1, y1, rgba, _fbMask[ctx]);
+            return;
+        }
+
         int spanX = Math.Max(1, x1 - x0);
         int spanY = Math.Max(1, y1 - y0);
 
@@ -568,6 +582,24 @@ public sealed class SoftwareGsRenderer : IGsRenderer
 
                 CommitPixel(ctx, baseAddr, width, x, y, v1.Z, srcRgba, alphaBlend);
             }
+        }
+    }
+
+    private void FillBlocks(uint start, int stride, int x0, int y0, int x1, int y1, uint color, uint mask)
+    {
+        if (mask == uint.MaxValue) return;
+        var keep = new Vector<uint>(mask);
+        var fill = new Vector<uint>(color & ~mask);
+        for (int y = y0; y < y1; y += 8)
+        for (int x = x0; x < x1; x += 8)
+        {
+            int offset = (int)GsLayout.Address(start, stride, x, y);
+            var block = _vram.AsSpan(offset, 256);
+            if (mask == 0)
+                MemoryMarshal.Cast<byte, uint>(block).Fill(color);
+            else
+                foreach (ref var pixels in MemoryMarshal.Cast<byte, Vector<uint>>(block))
+                    pixels = (pixels & keep) | fill;
         }
     }
 
@@ -711,7 +743,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
     {
         if (x < 0 || y < 0) return 0;
         uint byteOff = GsLayout.Address(baseAddr, stridePixels, x, y, format);
-        return (uint)(_vram[byteOff] | (_vram[byteOff + 1] << 8) | (_vram[byteOff + 2] << 16) | (_vram[byteOff + 3] << 24));
+        return BinaryPrimitives.ReadUInt32LittleEndian(_vram.AsSpan((int)byteOff, 4));
     }
 
     private uint BlendAlpha(int ctx, uint dst, uint src)
@@ -801,6 +833,9 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         bool useUv = (EffectivePrim & (1u << 8)) != 0;
         bool alphaBlend = (EffectivePrim & (1u << 6)) != 0;
 
+        uint color = PackRgba(v2.R, v2.G, v2.B, v2.A);
+        bool flatColor = color == PackRgba(v0.R, v0.G, v0.B, v0.A) && color == PackRgba(v1.R, v1.G, v1.B, v1.A);
+        bool flatDepth = v0.Z == v1.Z && v0.Z == v2.Z;
         for (int y = minY; y <= maxY; y++)
         {
             for (int x = minX; x <= maxX; x++)
@@ -811,11 +846,16 @@ public sealed class SoftwareGsRenderer : IGsRenderer
                 if (flip) { w0 = -w0; w1 = -w1; w2 = -w2; }
                 if (w0 < min0 || w1 < min1 || w2 < min2) continue;
 
-                byte r = (byte)((w0 * v0.R + w1 * v1.R + w2 * v2.R) / area);
-                byte g = (byte)((w0 * v0.G + w1 * v1.G + w2 * v2.G) / area);
-                byte b = (byte)((w0 * v0.B + w1 * v1.B + w2 * v2.B) / area);
-                byte a = (byte)((w0 * v0.A + w1 * v1.A + w2 * v2.A) / area);
-                uint srcRgba = PackRgba(r, g, b, a);
+                uint srcRgba = color;
+                byte r = v2.R, g = v2.G, b = v2.B, a = v2.A;
+                if (!flatColor)
+                {
+                    r = (byte)((w0 * v0.R + w1 * v1.R + w2 * v2.R) / area);
+                    g = (byte)((w0 * v0.G + w1 * v1.G + w2 * v2.G) / area);
+                    b = (byte)((w0 * v0.B + w1 * v1.B + w2 * v2.B) / area);
+                    a = (byte)((w0 * v0.A + w1 * v1.A + w2 * v2.A) / area);
+                    srcRgba = PackRgba(r, g, b, a);
+                }
 
                 if (textured)
                 {
@@ -836,7 +876,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
                     srcRgba = ApplyTextureFunction(ctx, tex, r, g, b, a);
                 }
 
-                uint z = (uint)((w0 * v0.Z + w1 * v1.Z + w2 * v2.Z) / area);
+                uint z = flatDepth ? v2.Z : (uint)((w0 * v0.Z + w1 * v1.Z + w2 * v2.Z) / area);
                 CommitPixel(ctx, baseAddr, width, x, y, z, srcRgba, alphaBlend);
             }
         }
@@ -923,10 +963,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
     {
         if (x < 0 || y < 0) return;
         uint byteOff = GsLayout.Address(baseAddr, stridePixels, x, y, format);
-        _vram[byteOff] = (byte)rgba;
-        _vram[byteOff + 1] = (byte)(rgba >> 8);
-        _vram[byteOff + 2] = (byte)(rgba >> 16);
-        _vram[byteOff + 3] = (byte)(rgba >> 24);
+        BinaryPrimitives.WriteUInt32LittleEndian(_vram.AsSpan((int)byteOff, 4), rgba);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

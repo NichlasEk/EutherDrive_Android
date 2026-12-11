@@ -50,12 +50,52 @@ public sealed unsafe class EeInterpreter
     public int RunBlock(int maxInstructions)
     {
         int executed = 0;
+        if (maxInstructions >= 32 && State.Halted == 0 && TraceHook == null)
+        {
+            // Run up to the first taken branch, including any initial delay slot.
+            // At a pending branch a whole idle iteration returns to the same state.
+            do
+            {
+                Step();
+                executed++;
+            } while (executed < 16 && State.BranchPending == 0 && State.Halted == 0);
+
+            if (State.BranchPending != 0 && State.Halted == 0 && TraceHook == null)
+                executed += BatchIdleLoop(maxInstructions - executed);
+        }
         while (executed < maxInstructions && State.Halted == 0)
         {
             Step();
             executed++;
         }
         return executed;
+    }
+
+    private int BatchIdleLoop(int budget)
+    {
+        uint delay = State.Pc;
+        uint target = State.BranchTarget;
+        uint distance = delay - target;
+        if (distance is < 4 or > 60 || ((delay | target) & 3) != 0 ||
+            (target >> EeMemory.PageShift) != (delay >> EeMemory.PageShift))
+            return 0;
+
+        // Only inspect ordinary mapped memory, never read ahead into MMIO.
+        // Match NOP* / BEQ zero,zero,target / NOP each slice, without caching.
+        byte* page = Bus.Memory.ReadPages[delay >> EeMemory.PageShift];
+        if (page == null) return 0;
+        uint* code = (uint*)(page + (target & EeMemory.PageMask));
+        int branch = (int)(distance >> 2) - 1;
+        if (code[branch] != (0x10000000u | (ushort)(-branch - 1)) || code[branch + 1] != 0)
+            return 0;
+        for (int i = 0; i < branch; i++)
+            if (code[i] != 0) return 0;
+
+        int period = branch + 2;
+        int skipped = budget - budget % period;
+        State.InstructionsExecuted += (uint)skipped;
+        State.Cop0[Cop0Reg.Count] += (uint)skipped;
+        return skipped;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveOptimization)]

@@ -18,6 +18,7 @@ internal static class Program
         string? biosPath = null;
         string? isoPath = null;
         string? dumpPpm = null;
+        var captures = new Queue<(long Step, string Path)>();
         long maxSteps = 1_000_000;
         bool trace = false;
         bool logMmio = false;
@@ -42,6 +43,15 @@ internal static class Program
                     break;
                 case "--dump-ppm" when i + 1 < args.Length:
                     dumpPpm = args[++i];
+                    break;
+                case "--capture":
+                    if (i + 2 >= args.Length || !long.TryParse(args[++i], out long at) ||
+                        at <= 0 || (captures.Count > 0 && at <= captures.Last().Step))
+                    {
+                        Console.Error.WriteLine("Expected --capture STEP PATH with increasing positive steps.");
+                        return 1;
+                    }
+                    captures.Enqueue((at, args[++i]));
                     break;
                 case "--steps" when i + 1 < args.Length:
                     maxSteps = long.Parse(args[++i]);
@@ -163,9 +173,16 @@ internal static class Program
                 Console.WriteLine($"Pad at {executed} instructions: {key}");
             }
             long stop = pad.TryPeek(out var next) ? Math.Min(maxSteps, next.Step) : maxSteps;
+            if (captures.TryPeek(out var capture)) stop = Math.Min(stop, capture.Step);
             int ran = ps2.RunInstructions((int)Math.Min(hotspots ? 10000 : 1 << 30, stop - executed));
             if (ran <= 0) break;
             executed += ran;
+            while (captures.TryPeek(out capture) && capture.Step <= executed)
+            {
+                captures.Dequeue();
+                Console.WriteLine($"Capture at {executed} PC={ps2.Ee.State.Pc:X8} kicks={ps2.Vu1.XgKicks} limits={ps2.Vu1.StepLimitHits}");
+                DumpFrame(ps2, capture.Path);
+            }
             if (hotspots && executed > maxSteps - maxSteps / 3)
             {
                 uint ep = ps2.Ee.State.Pc & ~0xFu;
@@ -214,30 +231,36 @@ internal static class Program
             foreach (var s in lastSyscalls!)
                 Console.WriteLine(s);
         }
-        if (dumpPpm != null)
+        if (dumpPpm != null) DumpFrame(ps2, dumpPpm);
+        if (captures.Count > 0)
         {
-            var fb = ps2.Gs.GetFrameBufferBgra32(out int w, out int h, out int stride);
-            using var fs = File.Create(dumpPpm);
-            var header = System.Text.Encoding.ASCII.GetBytes($"P6\n{w} {h}\n255\n");
-            fs.Write(header);
-            byte[] row = new byte[w * 3];
-            for (int y = 0; y < h; y++)
-            {
-                int srcRow = y * stride;
-                for (int x = 0; x < w; x++)
-                {
-                    row[x * 3 + 0] = fb[srcRow + x * 4 + 2]; // R
-                    row[x * 3 + 1] = fb[srcRow + x * 4 + 1]; // G
-                    row[x * 3 + 2] = fb[srcRow + x * 4 + 0]; // B
-                }
-                fs.Write(row);
-            }
-            Console.WriteLine($"Dumped GS framebuffer ({w}x{h}) to '{dumpPpm}'.");
-            if (ps2.Gs is EutherEmotion.Core.Video.SoftwareGsRenderer swGs)
-                Console.WriteLine($"  GS Debug: {swGs.GetDebugSummary()}");
+            Console.Error.WriteLine($"Stopped before capture at {captures.Peek().Step}.");
+            return 1;
         }
-
         return 0;
+    }
+
+    private static void DumpFrame(Ps2System ps2, string dumpPpm)
+    {
+        var fb = ps2.Gs.GetFrameBufferBgra32(out int w, out int h, out int stride);
+        using var fs = File.Create(dumpPpm);
+        var header = System.Text.Encoding.ASCII.GetBytes($"P6\n{w} {h}\n255\n");
+        fs.Write(header);
+        byte[] row = new byte[w * 3];
+        for (int y = 0; y < h; y++)
+        {
+            int srcRow = y * stride;
+            for (int x = 0; x < w; x++)
+            {
+                row[x * 3 + 0] = fb[srcRow + x * 4 + 2]; // R
+                row[x * 3 + 1] = fb[srcRow + x * 4 + 1]; // G
+                row[x * 3 + 2] = fb[srcRow + x * 4 + 0]; // B
+            }
+            fs.Write(row);
+        }
+        Console.WriteLine($"Dumped GS framebuffer ({w}x{h}) to '{dumpPpm}'.");
+        if (ps2.Gs is EutherEmotion.Core.Video.SoftwareGsRenderer swGs)
+            Console.WriteLine($"  GS Debug: {swGs.GetDebugSummary()}");
     }
 
     private static void RunBenchmark()
@@ -277,6 +300,7 @@ internal static class Program
         Console.WriteLine("  --elf <path>   [--steps N] [--trace]");
         Console.WriteLine("  --bios <path>  [--steps N] [--trace]");
         Console.WriteLine("  --iso <path> [--bios <path>] [--no-jit] [--hotspots] [--dump-ppm <path>]");
+        Console.WriteLine("  --capture STEP PATH  Save a PPM at a given instruction count, repeat in order.");
         Console.WriteLine("  --pad STEP BUTTON  Replace pad state after STEP instructions, repeat in order.");
         Console.WriteLine("                     up, down, left, right, cross, circle, start, release");
         Console.WriteLine("  --bench        Run EE interpreter speed benchmark");

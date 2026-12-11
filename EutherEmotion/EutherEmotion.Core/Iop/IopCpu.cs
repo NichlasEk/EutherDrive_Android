@@ -45,6 +45,25 @@ public sealed class IopCpu
 
     public void RunBlock(int instructions)
     {
+        // The IOP kernel idles in J self / NOP. Check RAM again each slice
+        // and execute the first pair normally to sample interrupts and update
+        // Cause, the branch target and the zero register.
+        if (instructions >= 8 && !BranchPending && (Pc & 3) == 0 && !Bus.IsInterruptPending &&
+            (Cop0[12] & Cop0[13] & 0xFF00u) == 0 &&
+            (Pc & 0x1FFFFFFFu) <= Memory.EeMemory.IopRamSize - 8 &&
+            Bus.Read32(Pc) == (0x08000000u | ((Pc >> 2) & 0x03FFFFFFu)) &&
+            Bus.Read32(Pc + 4) == 0)
+        {
+            uint start = Pc;
+            Step();
+            Step();
+            instructions -= 2;
+            if (Pc == start && !BranchPending)
+            {
+                InstructionsExecuted += (uint)(instructions & ~1);
+                instructions &= 1;
+            }
+        }
         for (int i = 0; i < instructions; i++)
             Step();
     }

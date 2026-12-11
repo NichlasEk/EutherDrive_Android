@@ -122,3 +122,51 @@ och samma EE- och IOP-adresser som tidigare. Kantändringen påverkade
 12 292 av 286 720 pixlar. Texten är fortfarande läsbar och tidigare
 linjer i bakgrunden har försvunnit. Slutbildens SHA-256 för PPM var
 `f8f1b419025caee2e5d397ce561180f909253b26b845d047b971afe3b8784ab6`.
+
+## 2026-12-11, titelskärm och huvudmeny
+
+Utgångspunkt `79c52f65`. Körningen nedan använder ett nytt argument
+`--capture STEP PATH` som sparar flera PPM-filer i samma process.
+Stegen räknas efter snabbstart. Använd samma gränser vid jämförelser,
+eftersom ett avbrott mitt i en CPU-skiva kan påverka schemaläggningen.
+
+```sh
+dotnet run -c Release --no-build --project EutherEmotion.Headless -- \
+  --bios "$BIOS" --iso "$ISO" --no-jit --steps 10000000000 \
+  --pad 2100000000 left --pad 2150000000 release \
+  --pad 2250000000 cross --pad 2300000000 release \
+  --pad 4300000000 start --pad 4340000000 release \
+  --pad 5500000000 start --pad 5540000000 release \
+  --pad 6800000000 start --pad 6840000000 release \
+  --pad 7900000000 cross --pad 7940000000 release \
+  --pad 9000000000 cross --pad 9040000000 release \
+  --capture 3000000000 /tmp/ee3.ppm --capture 4000000000 /tmp/ee4.ppm \
+  --capture 5000000000 /tmp/ee5.ppm --capture 6000000000 /tmp/ee6.ppm \
+  --capture 7000000000 /tmp/ee7.ppm --capture 8000000000 /tmp/ee8.ppm \
+  --capture 9000000000 /tmp/ee9.ppm --capture 10000000000 /tmp/ee10.ppm
+```
+
+Vid fem miljarder visas PRESS START BUTTON. Vid sex miljarder är GAME START
+markerat. Vid sju miljarder tonas menyn ut och antalet krediter har sjunkit
+från tre till två. Vid åtta till tio miljarder syns SELECT PLAYER svagt.
+Räknaren stannar på 152 051 XGKICK. VU1 nådde aldrig steggränsen.
+Ingen spelbar bana har verifierats.
+
+| Ändring | Tid för 3 miljarder instruktioner |
+|---|---:|
+| Före optimering | 101,30 s |
+| Tomma EE-loopar | 37,96 s |
+| Även GS-blockfyllning och konstant färg/djup | 30,27 s |
+| Även IOP:s tomma hopp | 29,13 s |
+
+Samma bildhashar vid 2,6 och 3 miljarder i alla fyra fallen. EE och GS
+tillsammans sänkte tiden för 10 miljarder från 408,89 till 189,67 s.
+Alla åtta PPM-filer var bytevis identiska och slutvärdena för PC, EPC,
+IOP-PC och primitivantal stämde. Enstaka delvis överlappande körningar
+ger ungefärliga tider. Detta mäter simulerade instruktioner, inklusive
+väntan, och säger inte hur snabbt en spelbar bana renderas.
+
+CPU-optimeringarna räknar endast hela tomma varv inom aktuellt tidssteg.
+De jämförs mot enkelstegning i testsviten. Blockfyllning jämförs mot
+pixelvis rendering av hela VRAM med mask, klippning och adressomslag.
+31 av 31 tester passerade i Release.

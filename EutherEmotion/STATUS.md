@@ -2,7 +2,7 @@
 
 **Senast uppdaterad:** 2026-12-11  
 **Branch:** `main`  
-**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **28/28** enhetstester gröna.
+**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **31/31** enhetstester gröna.
 
 ---
 
@@ -31,7 +31,7 @@
 ## Nästa steg (när vi fortsätter)
 
 1. **Gradius V och GS**
-   Följ upp övergången från Konami-loggan till titelmenyn och spelstart. Se [senaste körningarna](EXPERIMENT.md).
+   Titelskärm och huvudmeny visas. Utred väntan vid SELECT PLAYER efter Game Start. Se [senaste körningarna](EXPERIMENT.md).
    Sidlayouten för PSMCT32, PSMCT16, PSMCT16S, PSMT8 och PSMT4 har kontrollerats.
    Paletthantering, perspektivkorrektion och full VU-pipelining återstår.
 2. **Prestanda & JIT:**
