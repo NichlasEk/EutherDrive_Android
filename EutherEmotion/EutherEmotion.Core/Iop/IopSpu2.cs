@@ -69,8 +69,8 @@ public sealed class IopSpu2
         int core = off >= 0x400u ? 1 : 0;
         uint reg = off & 0x3FEu;
 
-        if (reg == 0x344u) // STATX
-            return (ushort)(_attr[core] & 0x3Fu);
+        if (reg == 0x344u) // STATX: bit 7 (0x0080) = 1 means DMA transfer ready!
+            return (ushort)((_attr[core] & 0x3Fu) | 0x0080u);
 
         return _regs[off >> 1];
     }
