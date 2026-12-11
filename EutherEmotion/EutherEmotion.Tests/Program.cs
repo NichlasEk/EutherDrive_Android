@@ -26,6 +26,7 @@ internal static unsafe class Program
         Run("SPU2 48-voice PS-ADPCM decoder & stereo mixer", TestSpu2Adpcm);
         Run("SIO2 DualShock 2 Port 0 controller protocol", TestDualShock2Sio2);
         Run("EE IL-JIT Dynarec equivalence vs Interpreter", TestEeJitEquivalence);
+        Run("EE IL-JIT fastmem LB/LBU/LH/LHU/LW/SW/LD/SD & MOVZ/MOVN", TestEeJitFastmemAndOps);
         Run("ElfLoader + End-to-End ELF Execution", TestElfEndToEnd);
 
         Console.WriteLine();
@@ -405,6 +406,51 @@ internal static unsafe class Program
         AssertEq(jitCount, interpCount, "JIT loop counter");
         AssertEq(jitSum, interpSum, "JIT loop sum");
         AssertEq(jitInstrs, interpInstrs, "JIT instructions executed");
+    }
+
+    private static void TestEeJitFastmemAndOps()
+    {
+        (long lb, ulong lbu, long lh, ulong lhu, ulong ld, uint movRes) RunMem(bool useJit)
+        {
+            using var ps2 = new Ps2System();
+            ps2.UseJit = useJit;
+            const uint entry = 0x0010_0000u;
+            const uint data = 0x0020_0000u;
+
+            ps2.Bus.Write64(data, 0x11223344_8090A0F0ul);
+
+            ps2.Bus.Write32(entry + 0, EncodeI(0x0F, 0, 16, 0x0020));      // lui $s0, 0x0020
+            ps2.Bus.Write32(entry + 4, EncodeI(0x20, 16, 8, 0));           // lb  $t0, 0($s0)  -> -16
+            ps2.Bus.Write32(entry + 8, EncodeI(0x24, 16, 9, 0));           // lbu $t1, 0($s0)  -> 0xF0
+            ps2.Bus.Write32(entry + 12, EncodeI(0x21, 16, 10, 0));         // lh  $t2, 0($s0)  -> (short)0xA0F0
+            ps2.Bus.Write32(entry + 16, EncodeI(0x25, 16, 11, 0));         // lhu $t3, 0($s0)  -> 0xA0F0
+            ps2.Bus.Write32(entry + 20, EncodeI(0x37, 16, 12, 0));         // ld  $t4, 0($s0)
+            ps2.Bus.Write32(entry + 24, EncodeI(0x3F, 16, 12, 16));        // sd  $t4, 16($s0)
+            ps2.Bus.Write32(entry + 28, EncodeR(0x00, 9, 0, 13, 0, 0x0A)); // movz $t5, $t1, $zero -> $t5 = 0xF0
+            ps2.Bus.Write32(entry + 32, 0x0000_000Cu);                     // syscall (halt)
+
+            ps2.Ee.Reset(entry);
+            ps2.Ee.HleSyscallHandler = _ => { ps2.Ee.State.Halted = 1; return true; };
+            ps2.RunInstructions(64);
+
+            AssertEq(ps2.Bus.Read64(data + 16), 0x11223344_8090A0F0ul, $"SD roundtrip (jit={useJit})");
+            return (
+                ps2.Ee.State.ReadGprS64(8),
+                ps2.Ee.State.ReadGprU64(9),
+                ps2.Ee.State.ReadGprS64(10),
+                ps2.Ee.State.ReadGprU64(11),
+                ps2.Ee.State.ReadGprU64(12),
+                ps2.Ee.State.ReadGprU32(13));
+        }
+
+        var iRes = RunMem(false);
+        var jRes = RunMem(true);
+        AssertEq(jRes.lb, iRes.lb, "JIT LB");
+        AssertEq(jRes.lbu, iRes.lbu, "JIT LBU");
+        AssertEq(jRes.lh, iRes.lh, "JIT LH");
+        AssertEq(jRes.lhu, iRes.lhu, "JIT LHU");
+        AssertEq(jRes.ld, iRes.ld, "JIT LD");
+        AssertEq(jRes.movRes, iRes.movRes, "JIT MOVZ");
     }
 
     private static void TestElfEndToEnd()
