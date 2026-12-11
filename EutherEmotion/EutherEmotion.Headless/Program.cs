@@ -127,7 +127,7 @@ internal static class Program
         double mips = sw.Elapsed.TotalSeconds > 0 ? (executed / sw.Elapsed.TotalSeconds) / 1_000_000.0 : 0;
         uint epc;
         unsafe { epc = ps2.Ee.State.Cop0[Cop0Reg.Epc]; }
-        Console.WriteLine($"Stopped: executed={executed:N0} instructions in {sw.Elapsed.TotalMilliseconds:F2} ms ({mips:F2} MIPS), EE_PC=0x{ps2.Ee.State.Pc:X8}, EPC=0x{epc:X8}, IOP_PC=0x{ps2.Iop.Pc:X8}, SIF(msflg=0x{ps2.Sif.MsFlg:X}, smflg=0x{ps2.Sif.SmFlg:X}, ctrl=0x{ps2.Sif.Ctrl:X}), GS_Prims={(ps2.Gs as EutherEmotion.Core.Video.SoftwareGsRenderer)?.PrimitivesDrawn ?? 0}, Halted={ps2.Ee.State.Halted}");
+        Console.WriteLine($"Stopped: executed={executed:N0} instructions in {sw.Elapsed.TotalMilliseconds:F2} ms ({mips:F2} MIPS), EE_PC=0x{ps2.Ee.State.Pc:X8}, EPC=0x{epc:X8}, IOP_PC=0x{ps2.Iop.Pc:X8}, SIF(msflg=0x{ps2.Sif.MsFlg:X}, smflg=0x{ps2.Sif.SmFlg:X}, ctrl=0x{ps2.Sif.Ctrl:X}), VU1_Kicks={ps2.Vu1.XgKicks}, GS_Prims={(ps2.Gs as EutherEmotion.Core.Video.SoftwareGsRenderer)?.PrimitivesDrawn ?? 0}, Halted={ps2.Ee.State.Halted}");
         if (logMmio)
         {
             Console.WriteLine($"  EE  INTC(stat=0x{ps2.Intc.Stat:X}, mask=0x{ps2.Intc.Mask:X}) DMAC(ctrl=0x{ps2.Dmac.Ctrl:X}, stat=0x{ps2.Dmac.Stat:X}) SIF0(chcr=0x{ps2.Dmac.GetChannel(EutherEmotion.Core.Hardware.DmaChannelId.Sif0).Chcr:X}, qwc=0x{ps2.Dmac.GetChannel(EutherEmotion.Core.Hardware.DmaChannelId.Sif0).Qwc:X}) SIF1(chcr=0x{ps2.Dmac.GetChannel(EutherEmotion.Core.Hardware.DmaChannelId.Sif1).Chcr:X})");
