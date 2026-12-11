@@ -23,6 +23,7 @@ internal static unsafe class Program
         Run("R5900 COP1 single-precision FPU", TestCop1Fpu);
         Run("GIF PATH3 DMA -> Software GS rasterizer & scanout", TestGifAndSoftwareGs);
         Run("VU1 micro-mode XGKICK -> GIF PATH1 -> GS scanout", TestVu1XgKick);
+        Run("HardwareGsRenderer GPU triangle/sprite batching", TestHardwareGsBatcher);
         Run("SPU2 48-voice PS-ADPCM decoder & stereo mixer", TestSpu2Adpcm);
         Run("SIO2 DualShock 2 Port 0 controller protocol", TestDualShock2Sio2);
         Run("EE IL-JIT Dynarec equivalence vs Interpreter", TestEeJitEquivalence);
@@ -322,6 +323,23 @@ internal static unsafe class Program
         AssertEq(fb[off + 0], (byte)0x30, "VU1 sprite B");
         AssertEq(fb[off + 1], (byte)0xEE, "VU1 sprite G");
         AssertEq(fb[off + 2], (byte)0x10, "VU1 sprite R");
+    }
+
+    private static void TestHardwareGsBatcher()
+    {
+        using var hwGs = new EutherEmotion.Core.Video.HardwareGsRenderer();
+        int flushedVerts = 0;
+        hwGs.OnFlushTriangles = (verts, _, _) => flushedVerts += verts.Length;
+
+        using var ps2 = new Ps2System(hwGs);
+        hwGs.WriteInternalRegister(0x00, 6ul); // Sprite -> 2 triangles (6 vertices)
+        hwGs.WriteInternalRegister(0x01, 0x80FF8040ul);
+        hwGs.WriteInternalRegister(0x05, ((10ul << 4) & 0xFFFFul) | (((10ul << 4) & 0xFFFFul) << 16));
+        hwGs.WriteInternalRegister(0x05, ((50ul << 4) & 0xFFFFul) | (((50ul << 4) & 0xFFFFul) << 16));
+
+        AssertEq(hwGs.TotalBatchedTriangles, 2L, "HardwareGS sprite -> 2 GPU triangles");
+        hwGs.Flush();
+        AssertEq(flushedVerts, 6, "HardwareGS flushed 6 vertices");
     }
 
     private static void TestSpu2Adpcm()

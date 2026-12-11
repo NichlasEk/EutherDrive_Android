@@ -189,16 +189,26 @@ public sealed class Ps2System : IDisposable
                 break;
         }
 
-        // Load game's BOOT2 ELF into EE RAM while keeping the real Sony kernel & IOP alive
+        // Load game's BOOT2 ELF into EE RAM, then hand off cleanly via Sony's real ExecPS2 syscall ($v1 = 7)
+        // so the kernel tears down EELOAD's thread and creates a clean thread/heap environment for the game!
         var elfRes = ElfLoader.Load(elfBytes, Bus);
         Jit.InvalidateAll();
-        Ee.State.Pc = elfRes.EntryPoint;
-        Ee.State.NextPc = elfRes.EntryPoint + 4;
+
+        // Write a tiny 4-instruction ExecPS2 trampoline at 0x0008_0000 (safe EELOAD scratch area)
+        const uint tramp = 0x0008_0000u;
+        Bus.Write32(tramp + 0, 0x2403_0007u); // addiu $v1, $zero, 7 (ExecPS2)
+        Bus.Write32(tramp + 4, 0x0000_000Cu); // syscall
+        Bus.Write32(tramp + 8, 0x0000_0000u); // nop
+        Bus.Write32(tramp + 12, 0x0802_0000u); // j tramp
+
+        Ee.State.Pc = tramp;
+        Ee.State.NextPc = tramp + 4;
         Ee.State.BranchPending = 0;
         Ee.State.InDelaySlot = 0;
-        Ee.State.WriteGprS32(29, 0x01FF_FFF0); // $sp
-        Ee.State.WriteGprS32(4, 0);            // argc = 0
-        Ee.State.WriteGprS32(5, 0);            // argv = null
+        Ee.State.WriteGprS32(4, (int)elfRes.EntryPoint); // $a0 = entry
+        Ee.State.WriteGprS32(5, 0);                      // $a1 = gp (0 = use ELF default)
+        Ee.State.WriteGprS32(6, 0);                      // $a2 = argc
+        Ee.State.WriteGprS32(7, 0);                      // $a3 = argv
 
         return (MountedDisc.Info, elfRes, bootSteps);
     }
