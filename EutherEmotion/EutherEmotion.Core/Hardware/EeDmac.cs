@@ -244,8 +244,21 @@ public sealed class EeDmac
 
             if (ch.Tte)
             {
-                // Transfer upper 64 bits of DMAtag before payload
-                sink(Vector128.Create(tag.GetElement(2), tag.GetElement(3), 0u, 0u));
+                // Transfer ONLY the upper 64 bits (2 words) of DMAtag to VIF0/VIF1!
+                if (id == DmaChannelId.Vif0)
+                {
+                    _vif0.WriteFifoWord(tag.GetElement(2));
+                    _vif0.WriteFifoWord(tag.GetElement(3));
+                }
+                else if (id == DmaChannelId.Vif1)
+                {
+                    _vif1.WriteFifoWord(tag.GetElement(2));
+                    _vif1.WriteFifoWord(tag.GetElement(3));
+                }
+                else
+                {
+                    sink(Vector128.Create(tag.GetElement(2), tag.GetElement(3), 0u, 0u));
+                }
             }
 
             switch (tagId)

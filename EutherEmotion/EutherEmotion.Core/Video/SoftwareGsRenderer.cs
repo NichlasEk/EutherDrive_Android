@@ -33,6 +33,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
     private uint _prim;
     private byte _curR, _curG, _curB, _curA;
     private int _curU, _curV; // 12.4 fixed-point UV
+    private float _curS, _curT, _curQ = 1.0f;
 
     private readonly uint[] _fbBase = new uint[2];
     private readonly int[] _fbWidth = [640, 640];
@@ -55,6 +56,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
     {
         public int X, Y;
         public int U, V;
+        public float S, T;
         public byte R, G, B, A;
     }
 
@@ -167,6 +169,13 @@ public sealed class SoftwareGsRenderer : IGsRenderer
                 _curG = (byte)((value >> 8) & 0xFFu);
                 _curB = (byte)((value >> 16) & 0xFFu);
                 _curA = (byte)((value >> 24) & 0xFFu);
+                uint qBits = (uint)(value >> 32);
+                if (qBits != 0) _curQ = BitConverter.UInt32BitsToSingle(qBits);
+                break;
+
+            case 0x02: // ST (2x float32)
+                _curS = BitConverter.UInt32BitsToSingle((uint)value);
+                _curT = BitConverter.UInt32BitsToSingle((uint)(value >> 32));
                 break;
 
             case 0x03: // UV (14-bit 10.4 fixed point)
@@ -327,6 +336,8 @@ public sealed class SoftwareGsRenderer : IGsRenderer
             Y = (rawY - _xyOffY[ctx]) >> 4,
             U = _curU,
             V = _curV,
+            S = _curQ != 0f ? _curS / _curQ : _curS,
+            T = _curQ != 0f ? _curT / _curQ : _curT,
             R = _curR,
             G = _curG,
             B = _curB,
@@ -483,6 +494,9 @@ public sealed class SoftwareGsRenderer : IGsRenderer
 
         uint baseAddr = _fbBase[ctx];
         int width = _fbWidth[ctx];
+        bool textured = (_prim & (1u << 4)) != 0;
+        bool useUv = (_prim & (1u << 8)) != 0;
+        bool alphaBlend = (_prim & (1u << 6)) != 0;
 
         for (int y = minY; y <= maxY; y++)
         {
@@ -498,7 +512,36 @@ public sealed class SoftwareGsRenderer : IGsRenderer
                 byte g = (byte)((w0 * v0.G + w1 * v1.G + w2 * v2.G) / area);
                 byte b = (byte)((w0 * v0.B + w1 * v1.B + w2 * v2.B) / area);
                 byte a = (byte)((w0 * v0.A + w1 * v1.A + w2 * v2.A) / area);
-                WriteVramPixel32(baseAddr, width, x, y, PackRgba(r, g, b, a));
+                uint srcRgba = PackRgba(r, g, b, a);
+
+                if (textured)
+                {
+                    int u, v;
+                    if (useUv)
+                    {
+                        u = (int)((w0 * v0.U + w1 * v1.U + w2 * v2.U) / area) >> 4;
+                        v = (int)((w0 * v0.V + w1 * v1.V + w2 * v2.V) / area) >> 4;
+                    }
+                    else
+                    {
+                        float s = (w0 * v0.S + w1 * v1.S + w2 * v2.S) / area;
+                        float t = (w0 * v0.T + w1 * v1.T + w2 * v2.T) / area;
+                        u = (int)(s * _texWidth[ctx]);
+                        v = (int)(t * _texHeight[ctx]);
+                    }
+                    uint tex = SampleTexture32(ctx, u, v);
+                    // Modulate texture with vertex color (PS2 0x80 = 1.0)
+                    byte mr = (byte)Math.Min(255, ((tex & 0xFF) * r) >> 7);
+                    byte mg = (byte)Math.Min(255, (((tex >> 8) & 0xFF) * g) >> 7);
+                    byte mb = (byte)Math.Min(255, (((tex >> 16) & 0xFF) * b) >> 7);
+                    byte ma = (byte)Math.Min(255, (((tex >> 24) & 0xFF) * a) >> 7);
+                    srcRgba = PackRgba(mr, mg, mb, ma);
+                }
+
+                if (alphaBlend)
+                    srcRgba = BlendAlpha(ReadVramPixel32(baseAddr, width, x, y), srcRgba);
+
+                WriteVramPixel32(baseAddr, width, x, y, srcRgba);
             }
         }
     }
@@ -538,6 +581,20 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         _vram[byteOff + 1] = (byte)(rgba >> 8);
         _vram[byteOff + 2] = (byte)(rgba >> 16);
         _vram[byteOff + 3] = (byte)(rgba >> 24);
+    }
+
+    public string GetDebugSummary()
+    {
+        int fbNonZero = 0, texNonZero = 0;
+        for (int i = 0; i < _vram.Length; i += 4)
+        {
+            if (_vram[i] != 0 || _vram[i + 1] != 0 || _vram[i + 2] != 0)
+            {
+                if (i < 640 * 448 * 4) fbNonZero++;
+                else texNonZero++;
+            }
+        }
+        return $"PMODE=0x{Pmode:X} DISPFB1=0x{DispFb1:X} DISPFB2=0x{DispFb2:X} FB0(base=0x{_fbBase[0]:X},w={_fbWidth[0]},psm={_fbPsm[0]}) OFF0=({_xyOffX[0]>>4},{_xyOffY[0]>>4}) SC0=({_scax0[0]}..{_scax1[0]},{_scay0[0]}..{_scay1[0]}) FB_px={fbNonZero} TEX_px={texNonZero} LastPrim=0x{_prim:X}(type={_prim&7},tme={(_prim>>4)&1},abe={(_prim>>6)&1},texPsm=0x{_texPsm[0]:X}) LastV=({_vQueue[0].X},{_vQueue[0].Y},rgb={_vQueue[0].R:X2}{_vQueue[0].G:X2}{_vQueue[0].B:X2})";
     }
 
     public ReadOnlySpan<byte> GetFrameBufferBgra32(out int width, out int height, out int stride)

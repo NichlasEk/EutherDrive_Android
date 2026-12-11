@@ -164,6 +164,8 @@ internal static class Program
                 fs.Write(row);
             }
             Console.WriteLine($"Dumped GS framebuffer ({w}x{h}) to '{dumpPpm}'.");
+            if (ps2.Gs is EutherEmotion.Core.Video.SoftwareGsRenderer swGs)
+                Console.WriteLine($"  GS Debug: {swGs.GetDebugSummary()}");
         }
 
         return 0;
