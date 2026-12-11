@@ -270,3 +270,29 @@ läser tillbaka hela värdet från MTSA. QFSRV använder de fyra lägsta bitarna
 38 av 38 tester passerade i Release, inklusive alla byteförskjutningar,
 överlappande register, klippflaggor, perspektiv och Z32. PS2-lösningen
 byggde utan varningar. UI och headless fick identiska kärnbibliotek.
+
+### Styrning och längre körning
+
+Det förlängda provet ovan tog 300,02 s till 16 miljarder EE-instruktioner
+(cirka 54,25 s emulerad tid). Vid 14 miljarder syntes 720 poäng. Vid 15
+miljarder syntes skeppet högre upp, skott och flera motståndare. Vid 16
+miljarder fortsatte banan med två rader fiender. Slutvärdena var 2 350 283
+XGKICK, 9 734 825 GS-primitiver och Halted=0. Kontrollbilderna vid 8, 10,
+11 och 12 miljarder matchade det kortare provet byte för byte.
+
+Med `bfab9932` kördes även en variant till 12 miljarder. Efter kryss vid
+11,10–11,14 miljarder lades följande argument till.
+
+```sh
+--pad 11400000000 down --pad 11600000000 release \
+--capture 11400000000 /tmp/before.ppm --capture 11600000000 /tmp/after.ppm \
+--capture 12000000000 /tmp/down.ppm
+```
+
+Bilden vid 11 miljarder var bytevis identisk med kontrollen. Vid 12
+miljarder låg skeppet ungefär 104 pixlar längre ned. Medianraden för
+motorljuset (x 118–155, y 35–399, blått >170 och grönt >150) flyttade
+från 151 till 255. Båda bilderna visade 240 poäng. Detta testar den
+skriptade PS2-kontrollen. Fysisk handkontroll, ljudkvalitet och en hel
+bana återstår. En ren export av committen byggde med 0 varningar och
+0 fel och klarade alla 38 tester.

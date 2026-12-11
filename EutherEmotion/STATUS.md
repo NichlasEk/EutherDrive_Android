@@ -9,7 +9,7 @@
 ## Verifierade milstolpar
 
 - **PS2 BIOS (`ps2-0160a-20010427.bin`):** Bootar hela Sony-kerneln, initierar 32 MB RDRAM, TLB/KSEG3, IOP, SIF, SPU2, CDVD och startar `OSDSYS` med **ren, korrekt 4:3-bild live i `EutherDrive.UI`** ("Sony Computer Entertainment" + glödande ljuspunkter med korrekt interlace-scanout och `ALPHA_1/2`-blending).
-- **Gradius V (SLUS_207.12)** visar minneskortsdialogen i 640×448 med EE-tolken. Med skriptad handkontroll går det att passera titelskärmen, huvudmenyn och spelarvalet. Första banan visar nu skeppet, fiender och en rullande bakgrund. Poängen når 240 vid 12 miljarder EE-instruktioner. Testet använder en ISO med 2048 byte per sektor och amerikansk BIOS 0160a från 2001-04-27. Se [körprotokollet](EXPERIMENT.md) för begränsningar och reproduktion.
+- **Gradius V (SLUS_207.12)** visar minneskortsdialogen i 640×448 med EE-tolken. Med skriptad handkontroll går det att passera titelskärmen, huvudmenyn och spelarvalet. Första banan visar nu skeppet, fiender och en rullande bakgrund. Skriptad styrning flyttar skeppet och långtestet når 720 poäng. Spelet går fortfarande långsammare än realtid. Testet använder en ISO med 2048 byte per sektor och amerikansk BIOS 0160a från 2001-04-27. Se [körprotokollet](EXPERIMENT.md) för begränsningar och reproduktion.
 - **EutherDrive-integration:** `Ps2Adapter` är kopplad i `EutherDrive.Core` och `EutherDrive.UI` med stöd för `.elf`, `.iso` (med automatisk BIOS-detektering) och 4 MB PS2 BIOS `.bin`.
 
 ---
