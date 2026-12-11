@@ -189,26 +189,17 @@ public sealed class Ps2System : IDisposable
                 break;
         }
 
-        // Load game's BOOT2 ELF into EE RAM, then hand off cleanly via Sony's real ExecPS2 syscall ($v1 = 7)
-        // so the kernel tears down EELOAD's thread and creates a clean thread/heap environment for the game!
+        // Load game's BOOT2 ELF into EE RAM while keeping the real Sony kernel & IOP alive
         var elfRes = ElfLoader.Load(elfBytes, Bus);
         Jit.InvalidateAll();
 
-        // Write a tiny 4-instruction ExecPS2 trampoline at 0x0008_0000 (safe EELOAD scratch area)
-        const uint tramp = 0x0008_0000u;
-        Bus.Write32(tramp + 0, 0x2403_0007u); // addiu $v1, $zero, 7 (ExecPS2)
-        Bus.Write32(tramp + 4, 0x0000_000Cu); // syscall
-        Bus.Write32(tramp + 8, 0x0000_0000u); // nop
-        Bus.Write32(tramp + 12, 0x0802_0000u); // j tramp
-
-        Ee.State.Pc = tramp;
-        Ee.State.NextPc = tramp + 4;
+        Ee.State.Pc = elfRes.EntryPoint;
+        Ee.State.NextPc = elfRes.EntryPoint + 4;
         Ee.State.BranchPending = 0;
         Ee.State.InDelaySlot = 0;
-        Ee.State.WriteGprS32(4, (int)elfRes.EntryPoint); // $a0 = entry
-        Ee.State.WriteGprS32(5, 0);                      // $a1 = gp (0 = use ELF default)
-        Ee.State.WriteGprS32(6, 0);                      // $a2 = argc
-        Ee.State.WriteGprS32(7, 0);                      // $a3 = argv
+        Ee.State.WriteGprS32(29, 0x01FF_FFF0); // $sp
+        Ee.State.WriteGprS32(4, 0);            // argc = 0
+        Ee.State.WriteGprS32(5, 0);            // argv = null
 
         return (MountedDisc.Info, elfRes, bootSteps);
     }
@@ -269,10 +260,16 @@ public sealed class Ps2System : IDisposable
         Ee.State.Cop0[Cop0Reg.Cause] = cause;
 
         uint status = Ee.State.Cop0[Cop0Reg.Status];
-        // EE requires IE (bit 0), EIE (bit 16), neither EXL (bit 1) nor ERL (bit 2), and not mid-delay-slot
-        if (Ee.State.BranchPending == 0 && (status & 0x0001_0007u) == 0x0001_0001u && (status & cause & 0xFF00u) != 0)
+        // EE requires IE (bit 0), EIE (bit 16), and neither EXL (bit 1) nor ERL (bit 2)
+        if ((status & 0x0001_0007u) == 0x0001_0001u && (status & cause & 0xFF00u) != 0)
         {
-            Ee.RaiseException(EeExceptionCode.Interrupt, Ee.State.Pc, false);
+            // If we stopped right on a branch delay slot (e.g. an 8-instr idle loop), finish the delay slot first!
+            if (Ee.State.BranchPending != 0)
+                Ee.Step();
+
+            status = Ee.State.Cop0[Cop0Reg.Status];
+            if ((status & 0x0001_0007u) == 0x0001_0001u && (status & cause & 0xFF00u) != 0)
+                Ee.RaiseException(EeExceptionCode.Interrupt, Ee.State.Pc, false);
         }
     }
 
