@@ -12,7 +12,7 @@ typedef struct {
 
 typedef struct {
     uint fb, zb, tex;
-    int stride, zMap, tw, th, texStride, count, top, eightBit, writeDepth, z24, alphaRef, blend, fix;
+    int stride, zMap, tw, th, texStride, count, top, eightBit, writeDepth, z24, alphaRef, blend, fix, clampModes;
 } State;
 
 inline int3 rgbSource(int selector, int3 src, int3 dst)
@@ -58,8 +58,9 @@ __kernel void palette(__global uchar *ram, __global const ushort *map,
         if (q == 0) q = t->area;
         float s = (a*t->s0 + b*t->s1 + c*t->s2) / q * g.tw;
         float v = (a*t->t0 + b*t->t1 + c*t->t2) / q * g.th;
-        int u = clamp(convert_int_sat_rtz(s), 0, g.tw-1);
-        int row = clamp(convert_int_sat_rtz(v), 0, g.th-1);
+        int u = convert_int_sat_rtz(s), row = convert_int_sat_rtz(v);
+        u = (g.clampModes & 1) ? clamp(u, 0, g.tw-1) : u & (g.tw-1);
+        row = (g.clampModes & 4) ? clamp(row, 0, g.th-1) : row & (g.th-1);
         // GsLayout.PaletteMaps stores Index8 after 16384 Index4 entries.
         int shift = g.eightBit ? 6 : 7;
         int offset = g.eightBit ? 10240 + 16384 : 10240;

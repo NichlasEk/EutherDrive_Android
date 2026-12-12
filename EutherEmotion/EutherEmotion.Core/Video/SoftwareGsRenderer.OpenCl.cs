@@ -30,7 +30,7 @@ public sealed partial class SoftwareGsRenderer
     private struct PaletteState
     {
         public uint Fb, Zb, Tex;
-        public int Stride, ZMap, Tw, Th, TexStride, Count, Top, EightBit, WriteDepth, Z24, AlphaRef, Blend, Fix;
+        public int Stride, ZMap, Tw, Th, TexStride, Count, Top, EightBit, WriteDepth, Z24, AlphaRef, Blend, Fix, ClampModes;
     }
 
     // Called only after IndependentRows proved non-overlap and page bounds.
@@ -118,7 +118,7 @@ public sealed partial class SoftwareGsRenderer
                 Count = _triangleCount, Top = _top, EightBit = eightBit ? 1 : 0,
                 WriteDepth = writeDepth ? 1 : 0, Z24 = z24 ? 1 : 0,
                 AlphaRef = (byte)(_testReg[ctx] >> 4), Blend = (byte)_alphaReg[ctx],
-                Fix = (byte)(_alphaReg[ctx] >> 32)
+                Fix = (byte)(_alphaReg[ctx] >> 32), ClampModes = (int)(_clamp[ctx] & 15)
             }, _palette8);
             _gpuBatches++;
             return true;

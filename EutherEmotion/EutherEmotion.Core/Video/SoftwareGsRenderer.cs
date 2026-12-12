@@ -47,6 +47,8 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
     private readonly uint[] _fbPsm = new uint[2];
     private readonly uint[] _fbMask = new uint[2];
     private readonly uint[] _texBase = new uint[2];
+    // Retain edge clamping until the guest configures CLAMP for each context.
+    private readonly ulong[] _clamp = [5, 5];
     private readonly int[] _texWidth = [64, 64];
     private readonly int[] _texHeight = [64, 64];
     private readonly int[] _texBufWidth = [64, 64];
@@ -156,6 +158,7 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         _zFormat[0] = _zFormat[1] = 0x30;
         _zbufBase[0] = _zbufBase[1] = 0;
         _zbufMask[0] = _zbufMask[1] = true; // Disabled until ZBUF is configured
+        _clamp[0] = _clamp[1] = 5;
         Array.Clear(_clutCache);
         _indexedClutKey = -1;
         _xyOffX[0] = _xyOffX[1] = 0;
@@ -292,6 +295,10 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
                 _curV = (int)((value >> 16) & 0x3FFFu);
                 break;
 
+            case 0x08: // CLAMP_1
+            case 0x09: // CLAMP_2
+                _clamp[reg - 0x08] = value;
+                break;
             case 0x06: // TEX0_1
             case 0x07: // TEX0_2
             {
@@ -732,14 +739,14 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         for (int x = 0; x < width; x++)
         {
             int u = (a.U + (b.U - a.U) * x / width) >> 4;
-            source[x] = columns[Math.Clamp(u, 0, _texWidth[ctx] - 1)];
+            source[x] = columns[WrapU(ctx, u)];
         }
         var pixels = MemoryMarshal.Cast<byte, ushort>(_vram);
         const int wrap = VramSize / 2 - 1;
         for (int y = 0; y < height; y++)
         {
             int v = (a.V + (b.V - a.V) * y / height) >> 4;
-            v = Math.Clamp(v, 0, _texHeight[ctx] - 1);
+            v = WrapV(ctx, v);
             int src = (int)GsLayout.Address(_texBase[ctx], _texBufWidth[ctx], 0, v, 2) >> 1;
             int dst = (int)GsLayout.Address(_fbBase[ctx], _fbWidth[ctx], 0, y0 + y, 2) >> 1;
             for (int x = 0; x < width; x++)
@@ -766,14 +773,14 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         for (int x = 0; x < width; x++)
         {
             int u = (a.U + (b.U - a.U) * x / width) >> 4;
-            source[x] = columns[Math.Clamp(u, 0, _texWidth[ctx] - 1)];
+            source[x] = columns[WrapU(ctx, u)];
         }
         var pixels = MemoryMarshal.Cast<byte, uint>(_vram);
         const int wrap = VramSize / 4 - 1;
         for (int y = 0; y < height; y++)
         {
             int v = (a.V + (b.V - a.V) * y / height) >> 4;
-            v = Math.Clamp(v, 0, _texHeight[ctx] - 1);
+            v = WrapV(ctx, v);
             int src = (int)GsLayout.Address(_texBase[ctx], _texBufWidth[ctx], 0, v) >> 2;
             int dst = (int)GsLayout.Address(_fbBase[ctx], _fbWidth[ctx], 0, y0 + y) >> 2;
             for (int x = 0; x < width; x++)
@@ -871,12 +878,31 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         return Modulate(tex, r, g, b, a);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static int TextureCoordinate(int value, int size, int mode, int region)
+    {
+        int min = region & 1023, max = (region >> 10) & 1023;
+        return mode switch
+        {
+            0 => value & (size - 1),
+            1 => Math.Clamp(value, 0, size - 1),
+            2 => Math.Min(Math.Max(value, min), max),
+            _ => (value & min) | max
+        };
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int WrapU(int ctx, int u) =>
+        TextureCoordinate(u, _texWidth[ctx], (int)_clamp[ctx] & 3, (int)(_clamp[ctx] >> 4));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private int WrapV(int ctx, int v) =>
+        TextureCoordinate(v, _texHeight[ctx], (int)(_clamp[ctx] >> 2) & 3, (int)(_clamp[ctx] >> 24));
+
     private uint SampleTexture32(int ctx, int u, int v)
     {
-        int w = _texWidth[ctx];
-        int h = _texHeight[ctx];
-        u = Math.Clamp(u, 0, w - 1);
-        v = Math.Clamp(v, 0, h - 1);
+        u = WrapU(ctx, u);
+        v = WrapV(ctx, v);
 
         uint baseAddr = _texBase[ctx];
         int bw = _texBufWidth[ctx];
@@ -1248,6 +1274,8 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         }
 
         if ((EffectivePrim & (1u << 4)) == 0) return true;
+        // Region modes can address texels outside the nominal texture pages.
+        if ((_clamp[ctx] & 10) != 0) return false;
         // The CLUT was copied at TEX0 time. Only texel reads can alias.
         uint format = _texPsm[ctx];
         int xShift = format is 0x13 or 0x14 ? 7 : 6;
@@ -1326,7 +1354,7 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
     // Project eight consecutive pixels in parallel. Keep the same order of
     // products, sums and division as the single-pixel STQ calculation.
     private static void ProjectRow(in Vertex a, in Vertex b, in Vertex c, int e0, int e1, int e2,
-        int dx0, int dx1, int dx2, float area, int tw, int th, int stride, bool four, Span<int> addresses)
+        int dx0, int dx1, int dx2, float area, int tw, int th, int stride, bool four, int modes, Span<int> addresses)
     {
         int heightBits = four ? 7 : 6;
         var lanes = Vector256.Create(0, 1, 2, 3, 4, 5, 6, 7);
@@ -1344,8 +1372,10 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
             q = Vector256.ConditionalSelect(Vector256.Equals(q, Vector256<float>.Zero), Vector256.Create(area), q);
             var u = Vector256.ConvertToInt32(s / q * tw);
             var v = Vector256.ConvertToInt32(t / q * th);
-            u = Vector256.Min(Vector256.Max(u, Vector256<int>.Zero), Vector256.Create(tw - 1));
-            v = Vector256.Min(Vector256.Max(v, Vector256<int>.Zero), Vector256.Create(th - 1));
+            u = (modes & 1) == 0 ? u & Vector256.Create(tw - 1)
+                : Vector256.Min(Vector256.Max(u, Vector256<int>.Zero), Vector256.Create(tw - 1));
+            v = (modes & 4) == 0 ? v & Vector256.Create(th - 1)
+                : Vector256.Min(Vector256.Max(v, Vector256<int>.Zero), Vector256.Create(th - 1));
             // Keep the page in the high bits and the in-page index below it.
             var page = (v >>> heightBits) * (stride >> 7) + (u >>> 7);
             var offset = ((v & Vector256.Create((1 << heightBits) - 1)) << 7) | (u & Vector256.Create(127));
@@ -1396,9 +1426,8 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         int padded = Vector256.IsHardwareAccelerated && length >= 8 ? (length + 7) & ~7 : 0;
         Span<int> projected = stackalloc int[padded];
         if (!projected.IsEmpty)
-            ProjectRow(a, b, c, e0, e1, e2, dx0, dx1, dx2, area, tw, th, stride, four, projected);
+            ProjectRow(a, b, c, e0, e1, e2, dx0, dx1, dx2, area, tw, th, stride, four, (int)_clamp[ctx], projected);
         var dimensions = Vector128.Create((float)tw, th, 0f, 0f);
-        var maximum = Vector128.Create(tw - 1, th - 1, 0, 0);
         bool flatDepth = a.Z == b.Z && b.Z == c.Z;
         var stq0 = Vector128.Create(a.S, a.T, a.Q, 0f);
         var stq1 = Vector128.Create(b.S, b.T, b.Q, 0f);
@@ -1420,8 +1449,7 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
                 float q = stq.GetElement(2);
                 var uv = stq / (q == 0 ? area : q);
                 var coord = Vector128.ConvertToInt32(uv * dimensions);
-                coord = Vector128.Min(Vector128.Max(coord, Vector128<int>.Zero), maximum);
-                int u = coord.GetElement(0), v = coord.GetElement(1);
+                int u = WrapU(ctx, coord.GetElement(0)), v = WrapV(ctx, coord.GetElement(1));
                 address = GsLayout.Indexed(stride, u, v, four);
             }
             byte value = _vram[(texBase + (uint)(address >> 1)) & (VramSize - 1u)];
@@ -1498,11 +1526,10 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         ulong da = unchecked((ulong)(dx0 * a.A + dx1 * b.A + dx2 * c.A) * alphaScale);
         int row = (int)GsLayout.Address(_fbBase[ctx], _fbWidth[ctx], 0, y);
         var columns = GsLayout.FrameColumns;
-        int maxU = _texWidth[ctx] - 1, maxV = _texHeight[ctx] - 1;
         for (; x <= end; x++, u = unchecked(u + du), v = unchecked(v + dv), alpha = unchecked(alpha + da))
         {
-            int tx = Math.Min((int)(Math.BigMul(u, uvScale, out _) >> 4), maxU);
-            int ty = Math.Min((int)(Math.BigMul(v, uvScale, out _) >> 4), maxV);
+            int tx = WrapU(ctx, (int)(Math.BigMul(u, uvScale, out _) >> 4));
+            int ty = WrapV(ctx, (int)(Math.BigMul(v, uvScale, out _) >> 4));
             int src = (int)GsLayout.Address(_texBase[ctx], _texBufWidth[ctx], tx, ty);
             uint texAlpha = _indexedClut[_vram[src + 3]] >> 24;
             uint factor = alphaScale == 0 ? c.A : (uint)(alpha >> 56);
@@ -1556,7 +1583,7 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
             _texPsm[ctx] == 0x1B && _texTcc[ctx] == 1 && _texTfx[ctx] == 0 &&
             _fbPsm[ctx] == 0 && _fbMask[ctx] == 0xFFFFFF && test == 0x30000 && _zbufMask[ctx]
             ? ulong.MaxValue / (ulong)area + 1 : 0;
-        bool indexedZ16 = Vector128.IsHardwareAccelerated && indexed && !useUv && _testReg[ctx] == 0x5000D &&
+        bool indexedZ16 = Vector128.IsHardwareAccelerated && (_clamp[ctx] & 10) == 0 && indexed && !useUv && _testReg[ctx] == 0x5000D &&
             _zFormat[ctx] is 0x32 or 0x3A && _fbPsm[ctx] == 0 && _fbMask[ctx] == 0xFF000000 &&
             area <= (1 << 24) && BitConverter.IsLittleEndian;
         bool indexedDepth = indexedZ16 && !alphaBlend && !_zbufMask[ctx] &&
@@ -1572,7 +1599,7 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
             (byte)_alphaReg[ctx] == 0x44 && _fbPsm[ctx] == 0 && _testReg[ctx] == 0x3000D &&
             _zbufMask[ctx] && BitConverter.IsLittleEndian;
         int x0 = 0, y0 = 0, tileWidth = 0, tileHeight = 0;
-        bool tile = indexed && fourBit && flatColor && !useUv && alphaBlend && _fbPsm[ctx] == 0 &&
+        bool tile = (_clamp[ctx] & 15) == 5 && indexed && fourBit && flatColor && !useUv && alphaBlend && _fbPsm[ctx] == 0 &&
             _testReg[ctx] == 0x3000D && _zbufMask[ctx] && maxX - minX < 256 && area <= (1 << 24) &&
             v0.Q == 1 && v1.Q == 1 && v2.Q == 1 &&
             TileAxis(v0.X, v1.X, v2.X, v0.S, v1.S, v2.S, out x0, out tileWidth) &&
@@ -1688,8 +1715,8 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
                     uint tex;
                     if (indexed)
                     {
-                        u = Math.Clamp(u, 0, _texWidth[ctx] - 1);
-                        v = Math.Clamp(v, 0, _texHeight[ctx] - 1);
+                        u = WrapU(ctx, u);
+                        v = WrapV(ctx, v);
                         int idx = fourBit ? ReadVramPixel4(_texBase[ctx], _texBufWidth[ctx], u, v)
                                           : ReadVramPixel8(_texBase[ctx], _texBufWidth[ctx], u, v);
                         tex = _indexedClut[idx];

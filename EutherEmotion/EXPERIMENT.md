@@ -2119,3 +2119,38 @@ och porten syns nu. Stora delar av bakgrunden är fortfarande mörka.
 94 tester passerade med obligatorisk GPU och med CPU utan SIMD.
 Mot e409a6b6 misslyckades testen för destinationsalfa och maskerad
 RGB-kopiering. Gradius V matchade tidigare bilder vid 300, 400 och 500.
+
+## 2026-12-12 – Återkommande VU1-program och texturadressering
+
+Baslinje b28fa72b. Tre körningar startade God of War II med samma
+skriptade inmatning, GPU aktiverad och utan UI. Ett monotont tidtagarur
+mätte hela intervallet från bildruta 3960 till 4200, inklusive
+inmatning och uttag av ljud och bilder. Körningarna överlappade
+delvis på värddatorn. Små tidsskillnader kan därför bero på belastning.
+
+Baslinjen nådde gränsen på 1024 kompilerade block senast vid 360.
+I stridsintervallet kördes 26,39 procent av VU1-paren kompilerat.
+Med upp till 16 versioner per startadress räckte 585 block fram till
+4200. Andelen kompilerade par i samma intervall blev 99,75 procent.
+Hela blocket valideras fortfarande före återanvändning. Samtliga 33
+sparade bildbuffertar matchade baslinjen byte för byte med enbart
+denna ändring. Tiden för 240 bildrutor sjönk från 26,321 s till
+24,530 s (9,12 respektive 9,78 bildrutor/s).
+
+GS använder CLAMP_1 och CLAMP_2 separat. Innan spelet skriver registret
+behålls tidigare kantbegränsning. Repeat och clamp fungerar i både
+CPU- och OpenCL-renderaren. Regionlägen kan nå sidor utanför den
+deklarerade texturstorleken och går därför genom den sekventiella
+CPU-vägen. Registerfält jämfördes med [OpenKh](https://openkh.dev/kh2/file/raw-texture.html)
+och regionlägen med [GSRendererSW](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/GS/Renderers/SW/GSRendererSW.cpp).
+
+Både med obligatorisk GPU och med CPU utan SIMD passerade 96 tester.
+På baslinjen fångade de nya testerna förlorade VU1-block och
+felaktig adressering. Gradius V matchade tidigare bilder byte för
+byte vid 300, 400 och 500. Ett separat försök med COLCLAMP i
+blandningssteget gav felaktiga färger i gränssnittet och ingår inte.
+
+Med både VU1- och GS-ändringarna tog 3960–4200 23,655 s
+(10,15 bildrutor/s). Andelen kompilerade par var 99,75 procent.
+Vid 4080 och 4200 syntes mer struktur på statyn. Stora delar av
+bakgrunden var fortfarande mörka. Ingen träff på VU1:s steggräns.

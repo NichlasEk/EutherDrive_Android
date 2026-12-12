@@ -933,6 +933,7 @@ internal static unsafe class Program
                 gs.WriteInternalRegister(0, blend ? 0x5Bul : 0x1Bul);
                 foreach (uint mode in new uint[] { 0, 1, 2, 3 })
                 {
+                    gs.WriteInternalRegister(8, (mode & 1) | ((mode & 2) << 1));
                     gs.WriteInternalRegister(6, texture | (4ul << 14) | ((ulong)psm << 20) |
                         (8ul << 26) | (8ul << 30) | ((ulong)mode << 34) | (0x3800ul << 37) |
                         ((ulong)(mode & 1) << 55) | (3ul << 56) | (1ul << 61));
@@ -1060,6 +1061,7 @@ internal static unsafe class Program
                 gs.WriteInternalRegister(0x4C, (0xFF000000ul << 32) | (32ul << 16));
                 gs.WriteInternalRegister(0x4E, 256 | (10ul << 24));
                 gs.WriteInternalRegister(0x47, gs == fast ? 0x5000Dul : 0x5000Ful);
+                gs.WriteInternalRegister(8, length % 2 == 0 ? 0ul : 5ul);
                 // 512 x 256 with a wider pitch to cross page rows in both layouts.
                 gs.WriteInternalRegister(6, 0x3000ul | (10ul << 14) | (psm << 20) |
                     (9ul << 26) | (8ul << 30) | (1ul << 34) | (0x3800ul << 37) | (1ul << 61));
@@ -1549,6 +1551,41 @@ internal static unsafe class Program
         for (int budget = 1; budget <= 14; budget++) Compare(budget);
     }
 
+    private static void TestVuProgramReuse()
+    {
+        if (!System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeCompiled || !BitConverter.IsLittleEndian) return;
+        using var ps2 = new Ps2System();
+        const uint code = 0x11008000;
+        var vu = ps2.Vu1;
+        for (uint i = 0; i < 5; i++)
+        {
+            ps2.Bus.Write32(code + i * 8, 0x8000033C);
+            ps2.Bus.Write32(code + i * 8 + 4, i == 3 ? 0x400002FFu : 0x2FFu);
+        }
+
+        void Run(uint value, int budget)
+        {
+            // Replace only the middle pair. A match on the entry word is insufficient.
+            ps2.Bus.Write32(code + 8, 0x10010000 | value);
+            vu.Vi[1] = 0;
+            vu.ExecuteMicro(0, 0, 0, budget);
+            AssertEq(vu.Vi[1], (ushort)value, "Selected VU program");
+        }
+
+        for (uint value = 1; value <= 3; value++)
+            for (int i = 0; i < 140; i++) Run(value, 5);
+        AssertEq(vu.BlocksGenerated, 3, "Three versions at one PC");
+        long before = vu.CompiledPairs;
+        Run(1, 2);
+        AssertEq(vu.CompiledPairs, before, "Restored block respects partial budget");
+        for (uint i = 0; i < 600; i++) Run(1 + i % 3, 5);
+        AssertEq(vu.CompiledPairs - before, 1800L, "Reused each three-pair prefix");
+        AssertEq(vu.BlocksGenerated, 3, "No recompilation after repeated uploads");
+        vu.Reset();
+        Run(2, 5);
+        AssertEq(vu.CompiledPairs, 0L, "Reset clears alternate versions");
+    }
+
     private static void TestVuCompiler()
     {
         using var compiled = new Ps2System();
@@ -1928,6 +1965,44 @@ internal static unsafe class Program
         }
     }
 
+    private static void TestTextureAddressing()
+    {
+        using var gs = new Core.Video.SoftwareGsRenderer();
+        gs.Reset();
+        // Draw an 8x8 pattern at page one. TEX0 declares only a 4x4 footprint.
+        gs.WriteInternalRegister(0x4C, 0x10001);
+        gs.WriteInternalRegister(0, 0);
+        for (uint y = 0; y < 8; y++)
+        for (uint x = 0; x < 8; x++)
+        {
+            gs.WriteInternalRegister(1, 0x80000000 | (y << 8) | x);
+            gs.WriteInternalRegister(5, (y << 20) | (x << 4));
+        }
+        gs.WriteInternalRegister(0x4C, 0x10000);
+        const ulong tex = 32 | (1ul << 14) | (2ul << 26) | (2ul << 30) | (3ul << 34);
+        gs.WriteInternalRegister(6, tex);
+        gs.WriteInternalRegister(7, tex);
+        void Sample(int context, uint u, uint v, uint expected)
+        {
+            gs.WriteInternalRegister(0, context == 0 ? 0x116ul : 0x316ul);
+            gs.WriteInternalRegister(3, (v << 20) | (u << 4));
+            gs.WriteInternalRegister(5, 0);
+            gs.WriteInternalRegister(5, (1ul << 20) | 16);
+            AssertEq(BinaryPrimitives.ReadUInt32LittleEndian(gs.Vram), 0x80000000 | expected, "Texture address");
+        }
+
+        gs.WriteInternalRegister(8, 4); // repeat U, clamp V
+        gs.WriteInternalRegister(9, 1); // clamp U, repeat V
+        Sample(0, 5, 6, 0x301);
+        Sample(1, 5, 6, 0x203);
+        gs.WriteInternalRegister(8, 10 | (2ul << 4) | (5ul << 14) | (1ul << 24) | (6ul << 34));
+        Sample(0, 0, 9, 0x602);
+        gs.WriteInternalRegister(8, 15 | (3ul << 4) | (4ul << 14) | (1ul << 24) | (2ul << 34));
+        Sample(0, 9, 11, 0x305);
+        gs.WriteInternalRegister(8, 0);
+        Sample(0, 9, 11, 0x301);
+    }
+
     private static void TestTextureHighlights()
     {
         using var gs = new Core.Video.SoftwareGsRenderer();
@@ -2078,6 +2153,7 @@ internal static unsafe class Program
         Run("GS aligned block fills match individual pixels", TestGsBlockFill);
         Run("GS exact Z32 interpolation around reciprocal cutoff", TestTriangleDepth);
         Run("GS clipped triangle coverage against per-pixel edges", TestTriangleCoverage);
+        Run("GS per-context repeat, clamp and regions", TestTextureAddressing);
         Run("GS HIGHLIGHT and HIGHLIGHT2 color and alpha", TestTextureHighlights);
         Run("GS indexed texture modulation and saturation", TestTextureModulation);
         Run("GS aligned scanout, scaling and VRAM wrap", TestScanoutBlocks);
@@ -2110,6 +2186,7 @@ internal static unsafe class Program
         Run("VU1 simultaneous operands and scalar arithmetic", TestVuSharedInputs);
         Run("VU1 compiled vector functions and integer transfers", TestVuVectorCompiler);
         Run("VU1 compiled loops, delay replacement and partial budgets", TestVuCompiledLoop);
+        Run("VU1 recurring microprograms at one PC", TestVuProgramReuse);
         Run("VU1 compiled pairs, delay budget and code replacement", TestVuCompiler);
         Run("VU1 wrapped SQ and masked LQ at step limit", TestVuMemoryWrap);
         Run("VU1 all destination masks for VF, ACC and SQ", TestVuMasks);

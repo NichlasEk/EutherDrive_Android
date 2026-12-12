@@ -10,9 +10,11 @@ public sealed unsafe partial class Vu1Unit
     private const int MinimumPairs = 2;
     private const int MaxPairs = 32;
     private const int Warmup = 128;
+    private const int MaxVersionsPerPc = 16;
     private const int GenerationLimit = 1024;
     private sealed record MicroBlock(ulong[] Code, Func<Vu1Unit, uint> Run, bool IncludesDelay);
     private readonly MicroBlock?[] _blocks = new MicroBlock[2048];
+    private readonly List<MicroBlock>?[] _variants = new List<MicroBlock>[2048];
     private readonly byte[] _hits = new byte[2048];
 
     public bool UseJit { get; set; } = true;
@@ -22,6 +24,7 @@ public sealed unsafe partial class Vu1Unit
     private void ResetCompiler()
     {
         Array.Clear(_blocks);
+        Array.Clear(_variants);
         Array.Clear(_hits);
         CompiledPairs = BlocksGenerated = 0;
     }
@@ -35,9 +38,24 @@ public sealed unsafe partial class Vu1Unit
         {
             // Both the EE and VIF can replace any part of a microprogram.
             // Never run a cached prefix before validating the entire block.
-            if (block.Code.Length > budget) return null;
-            if (code[..block.Code.Length].SequenceEqual(block.Code)) return block;
-            _blocks[index] = null;
+            if (code[..block.Code.Length].SequenceEqual(block.Code))
+                return block.Code.Length <= budget ? block : null;
+
+            // VIF uploads often alternate between programs at the same PC.
+            // Promote a matching version without generating another method.
+            if (_variants[index] is { } variants)
+            {
+                for (int i = 0; i < variants.Count; i++)
+                {
+                    var candidate = variants[i];
+                    if (!code[..candidate.Code.Length].SequenceEqual(candidate.Code)) continue;
+                    variants[i] = block;
+                    _blocks[index] = candidate;
+                    return candidate.Code.Length <= budget ? candidate : null;
+                }
+                // Bound lookup cost and leave room for other entry points.
+                if (variants.Count >= MaxVersionsPerPc - 1) return null;
+            }
         }
         if (BlocksGenerated >= GenerationLimit || ++_hits[index] < Warmup) return null;
         _hits[index] = 0;
@@ -65,6 +83,7 @@ public sealed unsafe partial class Vu1Unit
             branch = transfer;
         }
         if (length < MinimumPairs || length > budget) return null;
+        if (block != null) (_variants[index] ??= new()).Add(block);
         block = Compile(pc, code[..length].ToArray(), includesDelay);
         BlocksGenerated++;
         return _blocks[index] = block;
