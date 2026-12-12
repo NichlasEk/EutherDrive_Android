@@ -12,6 +12,73 @@ internal static unsafe class Program
     private static int _passed;
     private static int _failed;
 
+    private static void TestIpuNormalDma()
+    {
+        using var ps2 = new Ps2System();
+        var bus = ps2.Bus;
+        const uint cmd = 0x10002000, dma = 0x1000b400, source = 0x100000;
+        bus.Write32(0x1000e000, 1);
+        bus.Write32(cmd, 0x40000008);
+        AssertEq(bus.Read64(cmd + 48) >> 63, 1ul, "TOP waits for input");
+        bus.Write128(source, Vector128.Create(0x04030201u));
+        bus.Write32(dma + 16, source);
+        bus.Write32(dma + 32, 1);
+        bus.Write32(dma, 0x101);
+        AssertEq(bus.Read64(cmd + 48), 0x02030401ul, "DMA unblocks TOP");
+        AssertEq(bus.Read64(cmd), 0x02030401ul, "skip applied once on refill");
+        AssertEq(bus.Read32(0x1000e010) & 16, 16u, "DMA completion");
+        bus.Write32(0x1000b020, 48);
+        bus.Write32(0x1000b000, 0x100);
+        bus.Write32(cmd, 0x2c020000);
+        AssertEq(bus.Read32(cmd + 16) & 0x4000, 0x4000u, "unsupported block signals ECD");
+        AssertEq(bus.Read32(0x1000b020), 48u, "no output consumed on error");
+        AssertEq(bus.Read32(0x1000e010) & 8, 0u, "no output completion on error");
+        bus.Write32(cmd, 0);
+        AssertEq(bus.Read32(cmd + 16), 0u, "BCLR clears ECD and input");
+    }
+
+    private static void TestIpuInput()
+    {
+        using var ps2 = new Ps2System();
+        var bus = ps2.Bus;
+        const uint cmd = 0x10002000, ctrl = cmd + 16, bp = ctrl + 16, fifo = 0x10007010;
+        bus.Write32(cmd, 124);
+        bus.Write32(cmd, 0x40000000);
+        bus.Write128(fifo, Vector128.Create(0xababababu));
+        AssertEq(bus.Read64(cmd) >> 63, 1ul, "FDEC waits for next quadword");
+        bus.Write128(fifo, Vector128.Create(0x78563412u));
+        AssertEq(bus.Read64(cmd), 0xb1234567ul, "big endian unaligned preview");
+        bus.Write32(cmd, 0x40000004);
+        AssertEq(bus.Read32(cmd), 0x12345678u, "FDEC advances only FB bits");
+        AssertEq(bus.Read32(bp), 0x10000u, "one internal quadword remains");
+        bus.Write32(cmd, 0);
+        bus.Write32(cmd, 0x40000008);
+        bus.Intc.WriteStat(1u << 8);
+        bus.Write32(ctrl, 0x40000000);
+        AssertEq(bus.Read32(ctrl), 0u, "reset clears busy");
+        AssertEq(bus.Intc.Stat & 256, 256u, "reset interrupts pending command");
+    }
+
+    private static void TestIpuDma()
+    {
+        using var ps2 = new Ps2System();
+        var bus = ps2.Bus;
+        const uint cmd = 0x10002000, dma = 0x1000b400, source = 0x100000;
+        bus.Write32(0x1000e000, 1);
+        bus.Write32(source, 0x7000000b); // END, 11 quadwords
+        for (uint i = 1; i <= 11; i++)
+            bus.Write128(source + i * 16, Vector128.Create(i * 0x01010101));
+        bus.Write32(dma + 48, source);
+        bus.Write32(dma, 0x105);
+        AssertEq(bus.Read32(dma + 32), 1u, "DMA stalls when FIFO fills");
+        AssertEq(bus.Read32(cmd + 32), 0x20800u, "two internal plus eight queued");
+        bus.Write32(cmd, 0x50000000);
+        AssertEq(bus.Read32(dma) & 256, 0u, "END tag completes after refill");
+        AssertEq(bus.Read32(dma + 16), source + 192, "DMA consumed final quadword once");
+        bus.Write32(cmd, 0x40000000);
+        AssertEq(bus.Read32(cmd), 0x05050505u, "matrix consumed four quadwords");
+    }
+
     private static void TestQfsrv()
     {
         using var ps2 = new Ps2System();
@@ -1769,6 +1836,9 @@ internal static unsafe class Program
         Run("GS aligned scanout, scaling and VRAM wrap", TestScanoutBlocks);
         Run("GS physical page, block and column addresses", TestGsLayout);
         Run("GS RGB24 stream and high indexed lanes", TestGsPackedTransfer);
+        Run("IPU bitstream preview and reset", TestIpuInput);
+        Run("IPU DMA refill and decode errors", TestIpuNormalDma);
+        Run("IPU source chain backpressure", TestIpuDma);
         Run("EE QFSRV all byte alignments and PPACB decode", TestQfsrv);
         Run("IOP RAM, split blocks, cache isolation and MMIO interrupt", TestIopBlockMemory);
         Run("IOP self jump, delay slot and IRQ equivalence", TestIopIdle);

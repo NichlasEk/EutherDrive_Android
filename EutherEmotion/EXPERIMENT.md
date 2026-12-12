@@ -1939,3 +1939,28 @@ obligatorisk GPU, med CPU och med DOTNET_EnableHWIntrinsic=0. Release
 byggde utan varningar. UI visade menyn med samma kärna och en aktiv
 GPU-process. UI-provet hade 5 GiB processgräns och 2 GiB hanterad heap.
 Mätningarna gäller huvudmenyn. Spel efter menyn återstår att verifiera.
+
+## 2026-12-12 – God of War II efter val av svårighetsgrad
+
+Release med GPU och Ps2Adapter. Cross hölls i åtta bildrutor från 390,
+510, 630 och 750. New Game följt av Spartan (Normal). Med d082a31a
+stannade CDVD vid 888 läsningar och GS vid 836 FINISH till och med
+bildruta 1640. EE upprepade FDEC med åtta bitars förflyttning mot
+oimplementerade IPU-register. Kontrollinmatningen fortsatte att pollas.
+
+IPU tar nu emot data via FIFO och DMA, kan flytta bitpekaren, läsa
+32 bitar över en quadword-gräns och ta emot tabeller. När kön fylls
+pausar DMA med återstående QWC. Vid avkodningskommandon som saknar
+implementation rapporteras ECD. Detta är en tillfällig begränsning.
+VDEC, BDEC och färgkonvertering återstår för att visa MPEG-filmen.
+
+Vid bildruta 1640 hade spelet nu gjort 2397 läsningar. Med Start i åtta
+bildrutor var 120:e bildruta från 600 ökade GS FINISH från 836 vid 2800
+till 867 vid 2820. Kameran hade flyttats vid 3000 och 3200.
+Utan Start gav bildruta 2820 samma 4007 läsningar och 867 FINISH.
+Mellan 600 och 2800 gick 69 sekunder i provet med Start. Under den
+tiden syns den gamla bilden. Vid 3400 syns en större del av tronsalen
+med grafikfel. Spelbarhet är fortfarande oprövad.
+
+88 tester passerade med obligatorisk GPU. Gradius V matchade tidigare
+bildbuffertar byte för byte vid 300, 400 och 500.

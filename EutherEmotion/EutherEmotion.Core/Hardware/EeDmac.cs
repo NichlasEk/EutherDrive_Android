@@ -47,6 +47,7 @@ public sealed class EeDmac
     private readonly VifUnit _vif0;
     private readonly VifUnit _vif1;
 
+    internal Ipu Ipu { get; } = new();
     public uint Ctrl { get; private set; }
     public uint Stat { get; private set; }
     public uint Pcr { get; private set; }
@@ -63,6 +64,11 @@ public sealed class EeDmac
 
     public EeDmac(EeMemory memory, GifController gif, VifUnit vif0, VifUnit vif1)
     {
+        Ipu.Refill = () =>
+        {
+            if (GetChannel(DmaChannelId.IpuTo).Running)
+                ExecuteChannel(DmaChannelId.IpuTo);
+        };
         _memory = memory;
         _gif = gif;
         _vif0 = vif0;
@@ -71,6 +77,7 @@ public sealed class EeDmac
 
     public void Reset()
     {
+        Ipu.Reset();
         Array.Clear(_channels);
         Ctrl = 0;
         Stat = 0;
@@ -192,6 +199,13 @@ public sealed class EeDmac
             case DmaChannelId.Gif:
                 ExecuteSourceChannel(id, q => _gif.WriteQword(q));
                 break;
+            case DmaChannelId.IpuFrom:
+                // No output is available until the decoder produces a macroblock.
+                if (GetChannel(id).Qwc == 0) CompleteChannel(id);
+                break;
+            case DmaChannelId.IpuTo:
+                ExecuteSourceChannel(id, Ipu.Push);
+                break;
             case DmaChannelId.Sif1:
                 ExecuteSourceChannel(id, q => OnSif1Qword?.Invoke(q));
                 break;
@@ -205,7 +219,7 @@ public sealed class EeDmac
                 ExecuteSprTo();
                 break;
             default:
-                // VIF0/VIF1/IPU/SIF2: complete cleanly for early BIOS bring-up
+                // SIF2: complete cleanly for early BIOS bring-up
                 CompleteChannel(id);
                 break;
         }
@@ -214,21 +228,26 @@ public sealed class EeDmac
     private void ExecuteSourceChannel(DmaChannelId id, Action<Vector128<uint>> sink)
     {
         ref var ch = ref _channels[(int)id];
-        if (ch.Mode == 0)
+        bool ipu = id == DmaChannelId.IpuTo;
+        bool end = ch.Mode == 0;
+        if (ipu && ch.Qwc != 0 && !end)
         {
-            // Normal mode
+            // Resume the current tag after the input FIFO stalled.
+            uint tagId = (ch.Chcr >> 28) & 7;
+            end = tagId is 0 or 7 || (ch.Chcr & 0x80000080u) == 0x80000080u;
+        }
+        if (end || ipu)
+        {
             while (ch.Qwc > 0)
             {
+                if (ipu && Ipu.Full) return;
                 sink(ReadRamOrSpr128(ch.Madr));
                 ch.Madr += 16;
                 ch.Qwc--;
             }
-            CompleteChannel(id);
-            return;
         }
 
         // Source Chain mode
-        bool end = false;
         int guard = 0;
         while (!end && guard++ < 65536)
         {
@@ -315,6 +334,7 @@ public sealed class EeDmac
 
             while (ch.Qwc > 0)
             {
+                if (ipu && Ipu.Full) return;
                 sink(ReadRamOrSpr128(ch.Madr));
                 ch.Madr += 16;
                 ch.Qwc--;

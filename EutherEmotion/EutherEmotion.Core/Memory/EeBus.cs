@@ -49,6 +49,7 @@ public sealed unsafe class EeBus
         Mch = mch;
         Sif = sif;
         Dmac = dmac;
+        Dmac.Ipu.Interrupt = () => Intc.Raise(EeIrq.Ipu);
     }
 
     public void Reset()
@@ -182,6 +183,7 @@ public sealed unsafe class EeBus
             return;
         }
 
+        if (paddr == 0x1000_7010u) { Dmac.Ipu.Push(value); return; }
         var asU64 = value.AsUInt64();
         WriteMmio64(vaddr, asU64.GetElement(0));
         WriteMmio64(vaddr + 8, asU64.GetElement(1));
@@ -194,6 +196,7 @@ public sealed unsafe class EeBus
     {
         uint paddr = ToPhysical(vaddr);
 
+        if (paddr is >= 0x1000_2000 and < 0x1000_2040) return Dmac.Ipu.Read(paddr);
         // EE Timers (0x1000_0000 .. 0x1000_1FFF)
         if (paddr >= 0x1000_0000u && paddr < 0x1000_2000u)
             return Timers.Read32(paddr);
@@ -258,6 +261,7 @@ public sealed unsafe class EeBus
     private void WriteMmio32(uint vaddr, uint value)
     {
         uint paddr = ToPhysical(vaddr);
+        if (paddr is >= 0x1000_2000 and < 0x1000_2040) { Dmac.Ipu.Write(paddr, value); return; }
 
         if (paddr >= 0x1000_0000u && paddr < 0x1000_2000u)
         {
