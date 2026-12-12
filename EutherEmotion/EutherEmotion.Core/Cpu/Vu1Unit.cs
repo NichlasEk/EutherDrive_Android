@@ -59,20 +59,22 @@ public sealed unsafe class Vu1Unit
         StepLimitHits = GifTags = GifPayloadQwords = 0;
     }
 
+    // All branch addresses are multiples of eight, even before wrapping.
+    private const uint NoBranch = uint.MaxValue;
+
     public void ExecuteMicro(uint startAddrWords, uint xtop, uint xitop, int maxSteps = 65536)
     {
         Pc = (startAddrWords * 8u) & 0x3FF8u;
         XTop = xtop;
         XItop = xitop;
 
-        bool branchPending = false;
-        uint branchTarget = 0;
+        uint branchTarget = NoBranch;
         bool endPending = false;
 
         for (int step = 0; step < maxSteps; step++)
         {
-            uint lower = *(uint*)(_codeMem + (Pc & 0x3FF8u));
-            uint upper = *(uint*)(_codeMem + ((Pc + 4) & 0x3FFCu));
+            uint* pair = (uint*)(_codeMem + Pc);
+            uint lower = pair[0], upper = pair[1];
 
             bool eBit = (upper & 0x4000_0000u) != 0; // E-bit: end after next (delay slot) instruction
             bool iBit = (upper & 0x8000_0000u) != 0; // I-bit: lower word is immediate float I
@@ -80,16 +82,16 @@ public sealed unsafe class Vu1Unit
             uint nextPc = (Pc + 8u) & 0x3FF8u;
 
             // Only a branch from the preceding pair redirects this pair's successor.
-            uint successor = branchPending ? branchTarget & 0x3FF8u : nextPc;
-            branchPending = false;
-            ExecuteUpper(upper);
+            uint successor = branchTarget != NoBranch ? branchTarget & 0x3FF8u : nextPc;
+            branchTarget = NoBranch;
+            if ((upper & 0x7FF) != 0x2FF) ExecuteUpper(upper); // Upper NOP
             if (iBit)
             {
                 I = BitConverter.UInt32BitsToSingle(lower);
             }
-            else
+            else if (lower != 0x8000033C) // MOVE vf0, vf0
             {
-                ExecuteLower(lower, nextPc, ref branchPending, ref branchTarget);
+                branchTarget = ExecuteLower(lower, nextPc);
             }
 
             Vf[0] = Vector128.Create(0f, 0f, 0f, 1f);
@@ -106,31 +108,33 @@ public sealed unsafe class Vu1Unit
         StepLimitHits++;
     }
 
+    // VU destination bits run from X (bit 3) to W (bit 0).
+    private static readonly Vector128<float>[] LaneMasks = CreateLaneMasks();
+
+    private static Vector128<float>[] CreateLaneMasks()
+    {
+        var masks = new Vector128<float>[16];
+        var bits = Vector128.Create(8, 4, 2, 1);
+        for (int i = 0; i < masks.Length; i++)
+            masks[i] = Vector128.Equals(Vector128.Create(i) & bits, bits).AsSingle();
+        return masks;
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void WriteVf(int reg, Vector128<float> val, uint dest)
     {
-        reg &= 31;
         if (reg == 0) return;
-        if (dest == 0xFu) { Vf[reg] = val; return; }
-        var cur = Vf[reg];
-        Vf[reg] = Vector128.Create(
-            (dest & 8u) != 0 ? val.GetElement(0) : cur.GetElement(0),
-            (dest & 4u) != 0 ? val.GetElement(1) : cur.GetElement(1),
-            (dest & 2u) != 0 ? val.GetElement(2) : cur.GetElement(2),
-            (dest & 1u) != 0 ? val.GetElement(3) : cur.GetElement(3));
+        Vf[reg] = dest == 15 ? val : Vector128.ConditionalSelect(LaneMasks[dest], val, Vf[reg]);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void WriteAcc(Vector128<float> val, uint dest)
     {
-        if (dest == 0xFu) { Acc = val; return; }
-        var cur = Acc;
-        Acc = Vector128.Create(
-            (dest & 8u) != 0 ? val.GetElement(0) : cur.GetElement(0),
-            (dest & 4u) != 0 ? val.GetElement(1) : cur.GetElement(1),
-            (dest & 2u) != 0 ? val.GetElement(2) : cur.GetElement(2),
-            (dest & 1u) != 0 ? val.GetElement(3) : cur.GetElement(3));
+        Acc = dest == 15 ? val : Vector128.ConditionalSelect(LaneMasks[dest], val, Acc);
     }
+
+    // Spread XYZ into alternate bits so the positive and negative tests interleave.
+    private static ReadOnlySpan<byte> ClipBits => [0, 1, 4, 5, 16, 17, 20, 21];
 
     private void ExecuteUpper(uint upper)
     {
@@ -205,13 +209,10 @@ public sealed unsafe class Vu1Unit
                     case 0x1F: // CLIPw shifts in the six plane tests for this vertex.
                     {
                         float w = MathF.Abs(t.GetElement(3));
-                        uint flags = 0;
-                        for (int lane = 0; lane < 3; lane++)
-                        {
-                            float value = s.GetElement(lane);
-                            if (value > w) flags |= 1u << (2 * lane);
-                            if (value < -w) flags |= 2u << (2 * lane);
-                        }
+                        var bounds = Vector128.Create(w);
+                        uint positive = Vector128.GreaterThan(s, bounds).ExtractMostSignificantBits() & 7;
+                        uint negative = Vector128.LessThan(s, -bounds).ExtractMostSignificantBits() & 7;
+                        uint flags = ClipBits[(int)positive] | ((uint)ClipBits[(int)negative] << 1);
                         ClipFlags = ((ClipFlags << 6) | flags) & 0xFFFFFF;
                         break;
                     }
@@ -233,7 +234,7 @@ public sealed unsafe class Vu1Unit
         }
     }
 
-    private void ExecuteLower(uint lower, uint nextPc, ref bool branchPending, ref uint branchTarget)
+    private uint ExecuteLower(uint lower, uint nextPc)
     {
         uint op = lower >> 25;
         uint dest = (lower >> 21) & 0xFu;
@@ -298,30 +299,25 @@ public sealed unsafe class Vu1Unit
             case 0x1C: // FCGET
                 Vi[ft & 15] = (ushort)(ClipFlags & 0xFFF);
                 break;
-            case 0x20: // B (unconditional branch)
-                branchPending = true;
-                branchTarget = (uint)(nextPc + imm11 * 8);
-                break;
+            case 0x20: // B
+                return (uint)(nextPc + imm11 * 8);
             case 0x21: // BAL
                 Vi[ft & 15] = (ushort)(((nextPc + 8) & 0x3FF8) >> 3);
-                branchPending = true;
-                branchTarget = (uint)(nextPc + imm11 * 8);
-                break;
+                return (uint)(nextPc + imm11 * 8);
             case 0x24: // JR
-                branchPending = true;
-                branchTarget = (uint)(Vi[fs & 15] << 3);
-                break;
+                return (uint)(Vi[fs & 15] << 3);
             case 0x25: // JALR
-                branchTarget = (uint)(Vi[fs & 15] << 3);
+            {
+                uint target = (uint)(Vi[fs & 15] << 3);
                 Vi[ft & 15] = (ushort)(((nextPc + 8) & 0x3FF8) >> 3);
-                branchPending = true;
-                break;
-            case 0x28: if (Vi[fs & 15] == Vi[ft & 15]) { branchPending = true; branchTarget = (uint)(nextPc + imm11 * 8); } break; // IBEQ
-            case 0x29: if (Vi[fs & 15] != Vi[ft & 15]) { branchPending = true; branchTarget = (uint)(nextPc + imm11 * 8); } break; // IBNE
-            case 0x2C: if ((short)Vi[fs & 15] < 0) { branchPending = true; branchTarget = (uint)(nextPc + imm11 * 8); } break;       // IBLTZ
-            case 0x2D: if ((short)Vi[fs & 15] > 0) { branchPending = true; branchTarget = (uint)(nextPc + imm11 * 8); } break;       // IBGTZ
-            case 0x2E: if ((short)Vi[fs & 15] <= 0) { branchPending = true; branchTarget = (uint)(nextPc + imm11 * 8); } break;      // IBLEZ
-            case 0x2F: if ((short)Vi[fs & 15] >= 0) { branchPending = true; branchTarget = (uint)(nextPc + imm11 * 8); } break;      // IBGEZ
+                return target;
+            }
+            case 0x28: if (Vi[fs & 15] == Vi[ft & 15]) return (uint)(nextPc + imm11 * 8); break; // IBEQ
+            case 0x29: if (Vi[fs & 15] != Vi[ft & 15]) return (uint)(nextPc + imm11 * 8); break; // IBNE
+            case 0x2C: if ((short)Vi[fs & 15] < 0) return (uint)(nextPc + imm11 * 8); break; // IBLTZ
+            case 0x2D: if ((short)Vi[fs & 15] > 0) return (uint)(nextPc + imm11 * 8); break; // IBGTZ
+            case 0x2E: if ((short)Vi[fs & 15] <= 0) return (uint)(nextPc + imm11 * 8); break; // IBLEZ
+            case 0x2F: if ((short)Vi[fs & 15] >= 0) return (uint)(nextPc + imm11 * 8); break; // IBGEZ
 
             case 0x40: // Lower Special
             {
@@ -419,6 +415,7 @@ public sealed unsafe class Vu1Unit
                 break;
             }
         }
+        return NoBranch;
     }
 
     private void ExecuteXgKick(ushort qwordAddr)
@@ -451,13 +448,12 @@ public sealed unsafe class Vu1Unit
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static void StoreVf(byte* dst, Vector128<float> val, uint dest)
     {
-        float* f = (float*)dst;
-        if ((dest & 8u) != 0) f[0] = val.GetElement(0);
-        if ((dest & 4u) != 0) f[1] = val.GetElement(1);
-        if ((dest & 2u) != 0) f[2] = val.GetElement(2);
-        if ((dest & 1u) != 0) f[3] = val.GetElement(3);
+        if (dest != 15)
+            val = Vector128.ConditionalSelect(LaneMasks[dest], val, Vector128.Load((float*)dst));
+        val.Store((float*)dst);
     }
 
     private static int DestToLane(uint dest)

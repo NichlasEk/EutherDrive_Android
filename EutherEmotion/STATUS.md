@@ -2,7 +2,7 @@
 
 **Senast uppdaterad:** 2026-12-12<br>
 **Branch:** `main`  
-**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **58/58** enhetstester gröna.
+**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **60/60** enhetstester gröna.
 
 ---
 
@@ -10,7 +10,7 @@
 
 - **PS2 BIOS (`ps2-0160a-20010427.bin`):** Bootar hela Sony-kerneln, initierar 32 MB RDRAM, TLB/KSEG3, IOP, SIF, SPU2, CDVD och startar `OSDSYS` med **ren, korrekt 4:3-bild live i `EutherDrive.UI`** ("Sony Computer Entertainment" + glödande ljuspunkter med korrekt interlace-scanout och `ALPHA_1/2`-blending).
 - **Gradius V (SLUS_207.12)** visar minneskortsdialogen i 640×448 med EE-tolken. Med Enter upprepade gånger under Konami-loggan och X för att bekräfta går det att passera titelskärmen, huvudmenyn och spelarvalet. Försenad Start kan ge svart bild när introt använder IPU. Första banan visar nu skeppet, fiender och en rullande bakgrund. Skriptad styrning flyttar skeppet och långtestet når 720 poäng. Spelet går fortfarande långsammare än realtid. Testet använder en ISO med 2048 byte per sektor och amerikansk BIOS 0160a från 2001-04-27. Se [körprotokollet](EXPERIMENT.md) för begränsningar och reproduktion.
-- **Prestanda i Gradius V** med adaptiv JIT och trådad mjukvaru-GS på Linux x64 nådde cirka 71 % av realtid över 12 miljarder instruktioner inklusive uppstart och menyer. Efter ändringarna i EE-tolken och JIT tog adapterprovet i ed24e8c4 67,71 s för 2 500 bildrutor. De sista 500 på första banan tog 17,32 s, cirka 28,9 emulerade bildrutor/s. Se [mätningarna](EXPERIMENT.md).
+- **Prestanda i Gradius V** med adaptiv JIT och trådad mjukvaru-GS på Linux x64 nådde 34,7 emulerade bildrutor/s i början av banan och 18,1 i det tyngre avsnittet vid bildruta 3 401–3 700. Adapterprovet utan öppet fönster tog 113,74 s för 3 800 bildrutor. Se [mätningarna](EXPERIMENT.md).
 - **EutherDrive-integration:** `Ps2Adapter` är kopplad i `EutherDrive.Core` och `EutherDrive.UI` med stöd för `.elf`, `.iso` (med automatisk BIOS-detektering) och 4 MB PS2 BIOS `.bin`.
 
 ---

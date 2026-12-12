@@ -996,14 +996,15 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         if (_triangleCount == _triangles.Length) FinishTriangles();
     }
 
-    private static readonly ParallelOptions BandOptions = new() { MaxDegreeOfParallelism = Math.Min(6, Environment.ProcessorCount) };
+    private const int BandHeight = 8;
+    private static readonly ParallelOptions BandOptions = new() { MaxDegreeOfParallelism = Math.Min(10, Environment.ProcessorCount) };
 
     private void FinishTriangles()
     {
         if (_triangleCount == 0) return;
-        if (_estimatedPixels >= 8192 && _bottom - _top >= 31 && IndependentRows(_drawContext, _right, _bottom))
+        if (_estimatedPixels >= 4096 && _bottom - _top + 1 >= 2 * BandHeight && IndependentRows(_drawContext, _right, _bottom))
         {
-            Parallel.For(_top >> 4, (_bottom >> 4) + 1, BandOptions, DrawBand);
+            Parallel.For(_top / BandHeight, _bottom / BandHeight + 1, BandOptions, DrawBand);
             _parallelBatches++;
         }
         else
@@ -1011,7 +1012,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         _triangleCount = 0;
     }
 
-    private void DrawBand(int band) => DrawRange(band * 16, band * 16 + 15);
+    private void DrawBand(int band) => DrawRange(band * BandHeight, (band + 1) * BandHeight - 1);
 
     private void DrawRange(int first, int last)
     {

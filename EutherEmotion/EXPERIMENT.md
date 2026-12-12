@@ -793,3 +793,87 @@ Jag öppnade även det nya UI-bygget med samma startsekvens. Första
 banan syntes med skepp och fiender. Tre tidiga mätvärden var 32,7,
 35,6 och 34,0 emulerade bildrutor/s. Det är ögonblicksvärden under
 spel och ingen mätning av hela banan.
+
+## 2026-12-12 – VU1 och fördelning av bildrader
+
+Målet 60 emulerade bildrutor/s ger cirka 16,67 ms per bildruta.
+Jag profilerade trådarna separat med perf vid 499 Hz under bildruta
+3 001–3 800 i Gradius V. Med 7b1494a2 låg ungefär 40 % av proverna
+på emuleringstråden i VU1:s mikrokod, 16 % i EeJit.RunBlock och
+15 % i EeInterpreter.ExecuteInstruction. På övriga trådar låg cirka
+60 % i DrawIndexedSpan. Procenttalen avser samplad CPU-tid per
+trådgrupp. Trådarna kan arbeta samtidigt.
+
+### Ändringar
+
+- VU1 använder 16 förberäknade masker för VF, ACC och SQ. Klippningen
+  jämför XYZ parallellt och flätar ihop de sex teckenbitarna.
+  Instruktionspar med NOP behåller tidsräkning och fördröjda hopp.
+  Hoppmålet returneras direkt från ExecuteLower. Adress noll är
+  fortsatt giltig och JALR läser målet före eventuell överskrivning.
+- Trådad GS delar oberoende ytor i band om åtta rader. Gränsen för
+  parallellt arbete är 4 096 uppskattade pixlar och 16 rader. Högst
+  tio trådar får delta, begränsat av antalet logiska processorer.
+  Bandhöjden styr både uppdelningen och vilka rader som ritas.
+
+### Isolerade prov på Linux x64
+
+Ett lokalt prov körde 100 000 omgångar av 256 VU1-par med bland annat
+maskerade beräkningar, lagring, läsning och klippning. Efter uppvärmning
+var medianen av tre mätningar 658 ms i 7b1494a2, 491 ms med vektormasker,
+klippning och NOP-hantering samt 440 ms även med ändrad hoppbehandling.
+Tiderna gäller just detta syntetiska arbetsprov.
+
+GS-spåret från bildruta 3 701–3 770 tog 2 817 ms i median med tidigare
+bandindelning och 2 593 ms med den nya, tre trådade körningar vardera.
+En tidig försöksversion hade olika bandhöjd i uppdelning och ritning.
+Kontrollen av VRAM upptäckte avvikelsen och resultatet förkastades.
+Efter korrigering matchade alla tre kontrollsummor och slutminnen.
+En separat specialisering av DrawIndexedSpan gav liten skillnad och
+utelämnades.
+
+En ren Release-kopia byggde utan varningar. Samtliga 60 testfall
+passerade både med standardinställningarna och med två logiska
+processorer och DOTNET_EnableHWIntrinsic=0. Testerna jämför alla
+16 skrivmasker bitvis, även för bevarade NaN-värden och negativ nolla,
+samt förgrening över slutet av mikrominnet och JALR med samma käll-
+och länkregister.
+
+### Profilering av hela adaptern
+
+Med perf under de sista 800 bildrutorna tog det första paret 142,28
+respektive 119,51 s till bildruta 3 800. Det öppna spelfönstret var
+fortfarande igång under den första mätningen och stängdes innan
+den andra. Dessa tider har därför olika bakgrundslast.
+
+Med den nya koden stod VU1:s tre exekveringsmetoder för cirka 34 %
+av proverna på emuleringstråden. DrawIndexedSpan stod för cirka 50 %
+av proverna på övriga trådar. Antalet prover utanför emuleringstråden
+ökade från cirka 46 000 till 67 000 vid samma samplingsfrekvens.
+Fler samtidiga arbetstrådar kostar CPU-tid. Resultaten på värden med
+28 logiska processorer behöver följas upp på maskiner med färre kärnor.
+
+### Omtest med en körning i taget
+
+Samma adapter och knappsekvens kördes i följd utan perf, öppet
+spelfönster eller samtidiga byggen. Endast EutherEmotion.Core.dll
+byttes mellan versionerna. Tiderna omfattar ljud och bildutläsning.
+
+| Bildrutor | 7b1494a2 | Ny version | Emulerade bilder/s före och efter |
+|---|---:|---:|---:|
+| 1–3 800 | 134,70 s | 113,74 s | 28,2 → 33,4 |
+| 2 001–2 500 | 16,10 s | 14,39 s | 31,1 → 34,7 |
+| 3 001–3 800 | 44,44 s | 38,75 s | 18,0 → 20,6 |
+| 3 401–3 700 | 19,14 s | 16,55 s | 15,7 → 18,1 |
+
+I samtliga fyra körningar matchade alla 38 BGRA-stickprov bytevis,
+liksom SHA-256 för hela PCM-strömmen uppdelad i 100-bildsintervall
+samt XGKICK-räknarna. Det är en tidmätning per version i omtestet.
+Den tunga sekvensen tog cirka 55 ms per bildruta även efter ändringen.
+60 bilder/s skulle kräva att den går ungefär 3,3 gånger så snabbt.
+
+Testet för bandgränser jämför seriell och trådad ritning med klippta
+ytor på 15–33 rader. Menyn och båda banspåren behöll kontrollsummorna
+för hela VRAM och samma slutminne. UI-bygget hade 504 varningar och
+0 fel. PS2-kärnans SHA-256 matchade den testade versionen. Ingen ny
+mätning i öppet UI eller på Android ingår i omtestet.

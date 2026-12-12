@@ -258,6 +258,34 @@ internal static unsafe class Program
         }
     }
 
+    private static void TestGsBandEdges()
+    {
+        using var serial = new Core.Video.SoftwareGsRenderer();
+        using var queued = new Core.Video.SoftwareGsRenderer(threaded: true);
+        // The clipped span begins inside a band. Repeated blending detects
+        // both missing rows and rows drawn twice where workers meet.
+        foreach (int rows in new[] { 15, 16, 17, 24, 31, 32, 33 })
+        {
+            foreach (var gs in new[] { serial, queued })
+            {
+                gs.Reset();
+                gs.WriteInternalRegister(0x4C, 10ul << 16);
+                gs.WriteInternalRegister(0x40, (511ul << 16) | (5ul << 32) | ((ulong)(4 + rows) << 48));
+                gs.WriteInternalRegister(0, 0x43);
+                for (int i = 0; i < 2; i++)
+                {
+                    gs.WriteInternalRegister(1, i == 0 ? 0x40123456u : 0x40ABCDEFu);
+                    gs.WriteInternalRegister(5, 0);
+                    gs.WriteInternalRegister(5, 512ul << 4);
+                    gs.WriteInternalRegister(5, 64ul << 20);
+                }
+            }
+            Assert(queued.Vram.SequenceEqual(serial.Vram), $"Clipped band coverage for {rows} rows");
+            AssertEq(queued.ParallelBatchCount, rows >= 16 && Environment.ProcessorCount >= 4 ? 1L : 0L,
+                $"Clipped band threshold for {rows} rows");
+        }
+    }
+
     private static void TestGsQueue()
     {
         using var serial = new Core.Video.SoftwareGsRenderer();
@@ -611,6 +639,41 @@ internal static unsafe class Program
         AssertEq(Read(4, 3), 255u, "protected lane");
     }
 
+    private static void TestVuMasks()
+    {
+        using var ps2 = new Ps2System();
+        var vu = ps2.Vu1;
+        const uint code = 0x11008000, data = 0x1100C000;
+        var old = Vector128.Create(0x7FC01234u, 0x80000000u, 0x7F800000u, 0xFFFFFFFFu);
+        var input = Vector128.Create(2f, -3f, 4f, -5f);
+        vu.Vf[1] = input;
+        vu.Vf[2] = Vector128.Create(2f);
+        for (uint mask = 0; mask < 16; mask++)
+        {
+            vu.Vf[3] = vu.Acc = old.AsSingle();
+            ps2.Bus.Write128(data, old);
+            uint lanes = mask << 21;
+            ps2.Bus.Write32(code, 0x8000033C);
+            ps2.Bus.Write32(code + 4, lanes | (2u << 16) | (1u << 11) | (3u << 6) | 0x2A); // MUL
+            ps2.Bus.Write32(code + 8, lanes | 0x02000800); // SQ vf1, 0(vi0)
+            ps2.Bus.Write32(code + 12, 0x40000000 | lanes | (2u << 16) | (1u << 11) | 0x1BC); // MULAx + E
+            ps2.Bus.Write32(code + 16, 0x8000033C);
+            ps2.Bus.Write32(code + 20, 0x2FF);
+            vu.ExecuteMicro(0, 0, 0, 3);
+            var stored = ps2.Bus.Read128(data);
+            for (int lane = 0; lane < 4; lane++)
+            {
+                bool update = (mask & (8u >> lane)) != 0;
+                uint expected = update ? (input * 2f).AsUInt32().GetElement(lane) : old.GetElement(lane);
+                AssertEq(vu.Vf[3].AsUInt32().GetElement(lane), expected, $"VF {mask}/{lane}");
+                AssertEq(vu.Acc.AsUInt32().GetElement(lane), expected, $"ACC {mask}/{lane}");
+                AssertEq(stored.GetElement(lane), update ? input.AsUInt32().GetElement(lane) : old.GetElement(lane),
+                    $"SQ {mask}/{lane}");
+            }
+        }
+        AssertEq(vu.MicroInstructionsExecuted, 48L, "Count NOP and end delay pairs");
+    }
+
     private static void TestVuClip()
     {
         using var ps2 = new Ps2System();
@@ -683,6 +746,26 @@ internal static unsafe class Program
         ps2.Vu1.ExecuteMicro(0, 0, 0, 4);
         AssertEq(ps2.Vu1.Vf[23].GetElement(0), 0.25f, "ERCPR and MFP.x");
         AssertEq(ps2.Vu1.Vf[23].GetElement(1), 0f, "MFP lane mask");
+
+        // JALR must read the old target before overwriting its own source.
+        // 0x800 pairs wraps to address zero, which is a valid branch target.
+        ps2.Vu1.Vi[1] = 0x800;
+        Pair(2046, (0x25u << 25) | (1u << 16) | (1u << 11), nop);
+        Pair(2047, 0x10020003, nop); // delay: IADDIU vi2,vi0,3
+        Pair(0, 0x10030005, nop | 0x40000000);
+        Pair(1, 0x8000033C, nop);
+        ps2.Vu1.ExecuteMicro(2046, 0, 0, 4);
+        AssertEq(ps2.Vu1.Vi[1], (ushort)0, "Wrapped link");
+        AssertEq(ps2.Vu1.Vi[2], (ushort)3, "Delay at end of micro memory");
+        AssertEq(ps2.Vu1.Vi[3], (ushort)5, "Jump to first pair");
+        AssertEq(ps2.Vu1.Pc, 16u, "Wrapped branch resume");
+
+        Pair(8, (0x25u << 25) | (1u << 16) | (1u << 11), nop);
+        Pair(9, 0x8000033C, nop);
+        ps2.Vu1.ExecuteMicro(8, 0, 0, 4);
+        AssertEq(ps2.Vu1.Vi[1], (ushort)10, "JALR link in source register");
+        AssertEq(ps2.Vu1.Pc, 16u, "JALR uses old zero target");
+        AssertEq(ps2.Vu1.StepLimitHits, 0L, "Both branches reached E delay");
     }
     private static void TestCdFraming()
     {
@@ -887,6 +970,7 @@ internal static unsafe class Program
         Run("GIF packed green and blue lanes in both GS modes", TestPackedChannels);
         Run("GS incremental edges and exact color division", TestTriangleColor);
         Run("CDVD fixed RTC and BCD output", TestFixedRtc);
+        Run("GS clipped band edges and threshold", TestGsBandEdges);
         Run("GS parallel bands, order and alias fallback", TestGsBands);
         Run("GS threaded command ordering, IRQ, reset and shutdown", TestGsQueue);
         Run("GS depth blocks and alias fallback", TestGsDepthBlocks);
@@ -921,6 +1005,7 @@ internal static unsafe class Program
         Run("GIF PACKED XYZF2 keeps Y independent of Z", TestGifPackedXyzf);
         Run("GIF PACKED 128-bit RGBAQ & XYZ2 unpacking", TestGifPackedMode);
         Run("VIF1 packed vectors, skip, fill and mask", TestVifUnpack);
+        Run("VU1 all destination masks for VF, ACC and SQ", TestVuMasks);
         Run("VU1 clipping history, FCGET and masked bounds", TestVuClip);
         Run("VU1 branch and end delay slots, ITOF4, FTOI4 and MTIR", TestVuDelayAndConversion);
         Run("VU1 micro-mode XGKICK -> GIF PATH1 -> GS scanout", TestVu1XgKick);
