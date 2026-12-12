@@ -999,6 +999,75 @@ internal static unsafe class Program
             AssertEq(compiled.Vu1.BlocksGenerated, 192, "Every function reached compiled execution");
     }
 
+    private static void TestVuCompiledLoop()
+    {
+        using var compiled = new Ps2System();
+        using var reference = new Ps2System { UseJit = false };
+        const uint code = 0x11008000;
+        void Pair(uint index, uint lower, uint upper = 0x2FF)
+        {
+            foreach (var system in new[] { compiled, reference })
+            {
+                system.Bus.Write32(code + index * 8, lower);
+                system.Bus.Write32(code + index * 8 + 4, upper);
+            }
+        }
+
+        // Test the old vi2 before the delay pair decrements it. The loop
+        // must execute once more when the decrement changes 1 to 0.
+        Pair(0, 0x26FFFFFF); // FCOR sets vi1 to 1
+        Pair(1, 0x80012130); // IADD vi4,vi4,vi1
+        Pair(2, 0x5A0017FD); // IBGTZ vi2,-3
+        Pair(3, 0x800217F2); // IADDI vi2,vi2,-1
+        Pair(4, 0x8000033C, 0x400002FF);
+        Pair(5, 0x10050009);
+        var a = compiled.Vu1;
+        var b = reference.Vu1;
+        void Compare(int budget)
+        {
+            a.Vi[2] = b.Vi[2] = 5;
+            a.ExecuteMicro(0, 0, 0, budget);
+            b.ExecuteMicro(0, 0, 0, budget);
+            Assert(a.Vi.AsSpan().SequenceEqual(b.Vi) && a.Vf.AsSpan().SequenceEqual(b.Vf), $"Loop registers at {budget}");
+            AssertEq(a.Pc, b.Pc, "Loop next PC");
+            AssertEq(a.StepLimitHits, b.StepLimitHits, "Loop budget");
+            AssertEq(a.MicroInstructionsExecuted, b.MicroInstructionsExecuted, "Loop pair count");
+            AssertEq(a.I, b.I, "Immediate in delay pair");
+        }
+
+        for (int i = 0; i < 140; i++) Compare(26);
+        a.Vi[4] = b.Vi[4] = 0;
+        long before = a.CompiledPairs;
+        Compare(26);
+        if (System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeCompiled && BitConverter.IsLittleEndian)
+            AssertEq(a.CompiledPairs - before, 24L, "Six complete compiled iterations including delay pairs");
+        AssertEq(a.Vi[4], (ushort)6, "Count all iterations");
+        AssertEq(a.Vi[2], ushort.MaxValue, "Decision precedes delay write");
+        for (int budget = 1; budget <= 27; budget++) Compare(budget);
+
+        // Replace only the delay pair. An immediate with branch bits is data.
+        Pair(3, 0x40000000, 0x800002FF);
+        for (int i = 0; i < 140; i++) Compare(19);
+        AssertEq(a.I, 2f, "Recompiled immediate");
+        Pair(3, 0x80021BFC); // MTIR vi2,vf3x, via the generic lower dispatcher
+        for (int i = 0; i < 140; i++) Compare(10);
+        AssertEq(a.Vi[2], (ushort)0, "Generic delay operation");
+        Pair(3, 0x10060003, 0x400002FF); // E in the delay pair
+        for (int i = 0; i < 140; i++) Compare(5);
+        AssertEq(a.Pc, 8u, "End after one pair at the branch target");
+
+        Pair(0, 0x5A0017FF); // IBGTZ vi2,-1
+        Pair(1, 0x800217F2);
+        Pair(2, 0x8000033C, 0x400002FF);
+        Pair(3, 0x8000033C);
+        for (int i = 0; i < 140; i++) Compare(14);
+        before = a.CompiledPairs;
+        Compare(14);
+        if (System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeCompiled && BitConverter.IsLittleEndian)
+            AssertEq(a.CompiledPairs - before, 12L, "Two-pair loop");
+        for (int budget = 1; budget <= 14; budget++) Compare(budget);
+    }
+
     private static void TestVuCompiler()
     {
         using var compiled = new Ps2System();
@@ -1071,6 +1140,20 @@ internal static unsafe class Program
             long before = compiled.Vu1.MicroInstructionsExecuted;
             compiled.Vu1.ExecuteMicro(0, 0, 0, 12);
             AssertEq(observed, before + 7, "Callback count after compiled prefix");
+        }
+        Pair(7, 0x40000002);
+        Pair(8, 0x800006FC); // XGKICK in the branch delay pair
+        gs.OnGsIrq = () =>
+        {
+            AssertEq(compiled.Vu1.Pc, 64u, "Callback PC in delay pair");
+            observed = compiled.Vu1.MicroInstructionsExecuted;
+        };
+        for (int i = 0; i < 140; i++)
+        {
+            long before = compiled.Vu1.MicroInstructionsExecuted;
+            compiled.Vu1.ExecuteMicro(0, 0, 0, 11);
+            AssertEq(observed, before + 8, "Callback count in delay pair");
+            AssertEq(compiled.Vu1.Pc, 96u, "Resume after branch target and E delay");
         }
         compiled.Vu1.Reset();
         AssertEq(compiled.Vu1.BlocksGenerated, 0, "Reset clears compiled blocks");
@@ -1392,6 +1475,7 @@ internal static unsafe class Program
         Run("GIF PACKED 128-bit RGBAQ & XYZ2 unpacking", TestGifPackedMode);
         Run("VIF1 packed vectors, skip, fill and mask", TestVifUnpack);
         Run("VU1 compiled vector functions and integer transfers", TestVuVectorCompiler);
+        Run("VU1 compiled loops, delay replacement and partial budgets", TestVuCompiledLoop);
         Run("VU1 compiled pairs, delay budget and code replacement", TestVuCompiler);
         Run("VU1 wrapped SQ and masked LQ at step limit", TestVuMemoryWrap);
         Run("VU1 all destination masks for VF, ACC and SQ", TestVuMasks);

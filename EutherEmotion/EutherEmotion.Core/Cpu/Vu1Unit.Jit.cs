@@ -7,11 +7,11 @@ namespace EutherEmotion.Core.Cpu;
 
 public sealed unsafe partial class Vu1Unit
 {
-    private const int MinimumPairs = 4;
+    private const int MinimumPairs = 2;
     private const int MaxPairs = 32;
     private const int Warmup = 128;
     private const int GenerationLimit = 1024;
-    private sealed record MicroBlock(ulong[] Code, Func<Vu1Unit, uint> Run);
+    private sealed record MicroBlock(ulong[] Code, Func<Vu1Unit, uint> Run, bool IncludesDelay);
     private readonly MicroBlock?[] _blocks = new MicroBlock[2048];
     private readonly byte[] _hits = new byte[2048];
 
@@ -43,6 +43,7 @@ public sealed unsafe partial class Vu1Unit
         _hits[index] = 0;
 
         int length = 0;
+        bool branch = false, includesDelay = false;
         foreach (ulong pair in code)
         {
             uint lower = (uint)pair, upper = (uint)(pair >> 32);
@@ -50,11 +51,21 @@ public sealed unsafe partial class Vu1Unit
             // Keep E and XGKICK in the interpreter for exact delay and IRQ state.
             if ((upper & 0x40000000) != 0 ||
                 (!immediate && (lower & 0xFE0007FF) == 0x800006FC)) break;
+            bool transfer = !immediate && (lower >> 25) is >= 0x20 and <= 0x2F;
+            // Stop at the branch if its delay would exceed the budget
+            // or is itself a branch. Otherwise include the delay pair
+            // in both code validation and step accounting.
+            if (branch && (transfer || length == budget)) break;
             length++;
-            if (!immediate && (lower >> 25) is >= 0x20 and <= 0x2F) break;
+            if (branch)
+            {
+                includesDelay = true;
+                break;
+            }
+            branch = transfer;
         }
         if (length < MinimumPairs || length > budget) return null;
-        block = Compile(pc, code[..length].ToArray());
+        block = Compile(pc, code[..length].ToArray(), includesDelay);
         BlocksGenerated++;
         return _blocks[index] = block;
     }
@@ -68,7 +79,7 @@ public sealed unsafe partial class Vu1Unit
     // Emit direct calls with constant operands. The host JIT can inline the
     // memory operations, fold register indices and eliminate unused mask paths.
     // Upper executes first, including when lower reads its result.
-    private MicroBlock Compile(uint pc, ulong[] code)
+    private MicroBlock Compile(uint pc, ulong[] code, bool includesDelay)
     {
         var method = new DynamicMethod($"VU1_{pc:X4}", typeof(uint), [typeof(Vu1Unit)], typeof(Vu1Unit));
         var il = method.GetILGenerator();
@@ -100,15 +111,27 @@ public sealed unsafe partial class Vu1Unit
                 Emit(ExecuteIncrement, lower);
                 clearZero |= ((lower >> ((lower & 1) == 0 ? 11 : 16)) & 15) == 0;
             }
+            else if ((lower >> 25) is >= 0x10 and <= 0x13 or 0x1C)
+            {
+                Emit(ExecuteClipFlags, lower);
+                clearZero |= (lower >> 25) == 0x1C && (lower & 0xF0000) == 0;
+            }
+            else if ((lower >> 25) == 0x40 && (lower & 63) is 0x30 or 0x31 or 0x32 or 0x34 or 0x35)
+            {
+                Emit(ExecuteIntegerAlu, lower);
+                clearZero = true;
+            }
             else if (lower != 0x8000033C)
             {
                 il.Emit(OpCodes.Ldarg_0);
                 il.Emit(OpCodes.Ldc_I4, (int)lower);
                 il.Emit(OpCodes.Ldc_I4, (int)pc);
-                il.Emit(OpCodes.Call, ((Func<uint, uint, uint>)ExecuteLower).Method);
+                bool transfer = (lower >> 25) is >= 0x20 and <= 0x2F;
+                Func<uint, uint, uint> operation = transfer ? ExecuteBranch : ExecuteLower;
+                il.Emit(OpCodes.Call, operation.Method);
                 clearZero = true;
-                branch = (lower >> 25) is >= 0x20 and <= 0x2F;
-                if (!branch) il.Emit(OpCodes.Pop);
+                if (transfer) branch = true;
+                else il.Emit(OpCodes.Pop);
             }
             if (clearZero)
             {
@@ -116,11 +139,11 @@ public sealed unsafe partial class Vu1Unit
                 il.Emit(OpCodes.Call, ((Action)ClearZero).Method);
             }
         }
-        // A final branch leaves its target on the stack. Its delay pair
-        // is dispatched by the caller with the remaining step budget.
+        // The target stays on the IL stack across the delay pair, even
+        // if that pair changes the register used to compute it.
         if (!branch) il.Emit(OpCodes.Ldc_I4_M1);
         il.Emit(OpCodes.Ret);
-        return new MicroBlock(code, method.CreateDelegate<Func<Vu1Unit, uint>>());
+        return new MicroBlock(code, method.CreateDelegate<Func<Vu1Unit, uint>>(), includesDelay);
     }
 
     // Emit only the selected SIMD expression. Inlining the interpreter's

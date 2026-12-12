@@ -1476,3 +1476,66 @@ varv i kön med färg och position på varsin sida om paketgränserna.
 PS2-lösningen byggde utan varningar eller fel. UI byggde med 504
 varningar och noll fel. Kärnans SHA-256 i UI matchade slutproven.
 Android och öppet fönster ingick inte i denna mätning.
+
+## 2026-12-12 – VU1, hopp och korta loopar i Gradius V
+
+I en instrumenterad körning av `fc000443` var 125 232 960 av
+962 144 169 VU1-par tolkade. 62 087 623 av dem kördes direkt efter
+ett taget hopp. Av 46 776 001 tagna hopp från kompilerade block gick
+26 351 641 tillbaka till samma block.
+
+JIT-kompilatorn tar nu med paret efter hoppet när det ryms och kan
+köras säkert. Hoppmålet beräknas före detta par. Ett block som hoppar
+till sin egen början kan köras igen direkt eftersom det bara kan skriva
+i dataminnet och saknar anrop till GIF. Vid nästa inträde från annan
+kod kontrolleras hela blocket inklusive paret efter hoppet. E-biten,
+XGKICK och hopp i fördröjningsplatsen hanteras fortfarande av tolken.
+Minsta blockstorlek är två par och JIT-koden anropar specialiserade
+funktioner för hopp, heltalsoperationer och klippflaggor.
+
+Första provet tappade kompilering av samtliga 192 vektorfall där
+stegbudgeten tog slut exakt vid hoppet. Blocket får därför sluta vid
+hoppet i detta fall. Testerna jämför även ändrad mikrokod, räknare,
+register, programräknare och delvis körda varv med tolken. Ett
+grafikavbrott i paret efter ett hopp kontrollerar synligt tillstånd.
+
+### Gradius V med OpenCL utan fönster
+
+Samma inmatning och 3 800 bildrutor som i föregående prov. Kontrollens
+kärna hade samma SHA-256 som det tidigare slutbygget av `fc000443`.
+
+| Version | Totalt | 2 001–2 500 | 3 401–3 700 | Kompilerade par |
+| --- | ---: | ---: | ---: | ---: |
+| Kontroll | 97,34 s | 39,4 bilder/s | 21,2 bilder/s | 836 911 209 |
+| Slutbygge | 91,95 s | 45,2 bilder/s | 30,0 bilder/s | 954 989 109 |
+
+Antalet tolkade par minskade med 94,3 procent till 7 155 060.
+Båda körningarna gav 1 316 GPU-grupper och noll träffar på steggränsen.
+Samtliga 38 sparade BGRA-bilder var byteidentiska och SHA-256 för
+ljudet matchade i alla 38 block om 100 bildrutor.
+
+Två mellanbyggen med minst fyra par per block körde 898 332 855 par
+kompilerat och tog 86,53 respektive 119,50 s. Andra byggen och
+emulatorer belastade värden under serien. Väntan i GS Flush under de
+300 tunga bildrutorna varierade också från 1,43 s i kontrollen till
+0,60 s i slutprovet. En enskild jämförelse visar därför ingen säker
+storlek på FPS-vinsten från VU1.
+
+### Isolerad CPU-tid för en sexparsloop
+
+Med tråden bunden till CPU 10 mättes trådens CPU-tid på Linux
+(`CLOCK_THREAD_CPUTIME_ID`). Ett varv består av FCOR, IADD, FCGET,
+IADD, IBGTZ och IADDI med ADDi i övre halvan av båda IADD-paren.
+Varje anrop körde 42 varv och två avslutande par. En mätning omfattade
+100 000 anrop, totalt 25,4 miljoner par. Ordningen var kontroll,
+slutbygge, slutbygge, kontroll med sex mätningar per process.
+Medianen för de tre sista mätningarna från vardera processen per
+version blev 277,4 ms för kontrollen och 43,9 ms för slutbygget.
+Båda gav samma vi4 och PC utan träffar på steggränsen. Detta prov
+gynnar korta återkommande hopp och saknar grafiklast.
+
+71 av 71 tester passerade med standardval, krav på GPU, avstängda
+AVX och AVX2, två processorer utan hårdvaruintrinsics samt dold
+OpenCL-drivrutin. PS2-lösningen byggde utan varningar eller fel.
+UI byggde med 504 varningar och noll fel. Kärnans SHA-256 i UI
+matchade slutprovet. Android och öppet fönster ingick inte.

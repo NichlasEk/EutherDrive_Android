@@ -2,7 +2,7 @@
 
 **Senast uppdaterad:** 2026-12-12<br>
 **Branch:** `main`  
-**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **70/70** enhetstester gröna.
+**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **71/71** enhetstester gröna.
 
 ---
 
@@ -11,7 +11,7 @@
 - **PS2 BIOS (`ps2-0160a-20010427.bin`):** Bootar hela Sony-kerneln, initierar 32 MB RDRAM, TLB/KSEG3, IOP, SIF, SPU2, CDVD och startar `OSDSYS` med **ren, korrekt 4:3-bild live i `EutherDrive.UI`** ("Sony Computer Entertainment" + glödande ljuspunkter med korrekt interlace-scanout och `ALPHA_1/2`-blending).
 - **Gradius V (SLUS_207.12)** visar minneskortsdialogen i 640×448 med EE-tolken. Med Enter upprepade gånger under Konami-loggan och X för att bekräfta går det att passera titelskärmen, huvudmenyn och spelarvalet. Försenad Start kan ge svart bild när introt använder IPU. Första banan visar nu skeppet, fiender och en rullande bakgrund. Skriptad styrning flyttar skeppet och långtestet når 720 poäng. Spelet går fortfarande långsammare än realtid. Testet använder en ISO med 2048 byte per sektor och amerikansk BIOS 0160a från 2001-04-27. Se [körprotokollet](EXPERIMENT.md) för begränsningar och reproduktion.
 - **Prestanda i Gradius V** med adaptiv JIT och trådad mjukvaru-GS på Linux x64 nådde 34,7 emulerade bildrutor/s i början av banan och 18,1 i det tyngre avsnittet vid bildruta 3 401–3 700. Adapterprovet utan öppet fönster tog 113,74 s för 3 800 bildrutor. Se [mätningarna](EXPERIMENT.md).
-- **VU1-JIT** genererar SIMD-operationer direkt och körde 87 procent av instruktionsparen i kompilerade block i Gradius V. Det syntetiska VU1-provet tog cirka 105 ms mot 270 ms tidigare.
+- **VU1-JIT** kompilerar nu även korta loopar och instruktionsparet efter ett hopp. I Gradius V kördes 99,3 procent av paren kompilerat. Med OpenCL utan fönster tog 3 800 bildrutor 91,95 s. Början av banan nådde 45,2 bilder/s och det tyngre avsnittet 30,0 bilder/s i detta prov. Se [mätningarna](EXPERIMENT.md) för variationen mellan körningar.
 - **Valbar OpenCL-rendering på Linux** med `EUTHEREMOTION_GPU=1` återanvänder oförändrade ytor. Uppladdning av ytdata minskade 54 procent i det tunga grafikspåret. CPU är standard för GS.
 - **Indexerade trianglar med Z16 och Z16S** använder förberäknade kolumnadresser på CPU. På datorer med Vector256 beräknar mjukvaru-GS åtta texturkoordinatpar samtidigt för rader från 16 pixlar.
 - **EE-JIT** återgår till kompilerade block efter tolkade hopp och prioriterar återkommande loopar.

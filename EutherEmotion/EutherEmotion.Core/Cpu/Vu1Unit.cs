@@ -84,11 +84,29 @@ public sealed unsafe partial class Vu1Unit
             if (entry && maxSteps - executed >= MinimumPairs &&
                 GetBlock(pc, maxSteps - executed) is { } block)
             {
-                branchTarget = block.Run(this);
+                // A compiled block cannot write microcode or call the GIF.
+                // A branch back to this same block can reuse its validation
+                // until the remaining budget requires a partial iteration.
                 int length = block.Code.Length;
-                pc = (pc + (uint)length * 8) & 0x3FF8;
-                executed += length;
-                CompiledPairs += length;
+                uint fallthrough = (pc + (uint)length * 8) & 0x3FF8;
+                do
+                {
+                    branchTarget = block.Run(this);
+                    executed += length;
+                    CompiledPairs += length;
+                    if (!block.IncludesDelay || branchTarget == NoBranch)
+                    {
+                        pc = fallthrough;
+                        break;
+                    }
+                    uint target = branchTarget & 0x3FF8;
+                    branchTarget = NoBranch;
+                    if (target != pc)
+                    {
+                        pc = target;
+                        break;
+                    }
+                } while (maxSteps - executed >= length);
                 entry = branchTarget == NoBranch;
                 continue;
             }
@@ -332,20 +350,41 @@ public sealed unsafe partial class Vu1Unit
                 if ((dest & (8u >> lane)) != 0) words[lane] = Vi[ft];
     }
 
-    private uint ExecuteLower(uint lower, uint nextPc)
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private uint ExecuteBranch(uint lower, uint nextPc)
     {
-        uint op = lower >> 25;
-        uint dest = (lower >> 21) & 0xFu;
-        int ft = (int)((lower >> 16) & 0x1F);
-        int fs = (int)((lower >> 11) & 0x1F);
-        int fd = (int)((lower >> 6) & 0x1F);
+        int ft = (int)(lower >> 16) & 15, fs = (int)(lower >> 11) & 15;
         int imm11 = SignExtend11((int)(lower & 0x7FFu));
-
-        switch (op)
+        switch (lower >> 25)
         {
-            case 4 or 5 or 8 or 9:
-                ExecuteInteger(lower);
-                break;
+            case 0x20: // B
+                return (uint)(nextPc + imm11 * 8);
+            case 0x21: // BAL
+                Vi[ft] = (ushort)(((nextPc + 8) & 0x3FF8) >> 3);
+                return (uint)(nextPc + imm11 * 8);
+            case 0x24: // JR
+                return (uint)(Vi[fs] << 3);
+            case 0x25: // JALR
+            {
+                uint target = (uint)(Vi[fs] << 3);
+                Vi[ft] = (ushort)(((nextPc + 8) & 0x3FF8) >> 3);
+                return target;
+            }
+            case 0x28: if (Vi[fs] == Vi[ft]) return (uint)(nextPc + imm11 * 8); break; // IBEQ
+            case 0x29: if (Vi[fs] != Vi[ft]) return (uint)(nextPc + imm11 * 8); break; // IBNE
+            case 0x2C: if ((short)Vi[fs] < 0) return (uint)(nextPc + imm11 * 8); break; // IBLTZ
+            case 0x2D: if ((short)Vi[fs] > 0) return (uint)(nextPc + imm11 * 8); break; // IBGTZ
+            case 0x2E: if ((short)Vi[fs] <= 0) return (uint)(nextPc + imm11 * 8); break; // IBLEZ
+            case 0x2F: if ((short)Vi[fs] >= 0) return (uint)(nextPc + imm11 * 8); break; // IBGEZ
+        }
+        return NoBranch;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void ExecuteClipFlags(uint lower)
+    {
+        switch (lower >> 25)
+        {
             case 0x10: // FCEQ
                 Vi[1] = (ushort)(ClipFlags == (lower & 0xFFFFFF) ? 1 : 0);
                 break;
@@ -359,43 +398,57 @@ public sealed unsafe partial class Vu1Unit
                 Vi[1] = (ushort)(((ClipFlags | lower) & 0xFFFFFF) == 0xFFFFFF ? 1 : 0);
                 break;
             case 0x1C: // FCGET
-                Vi[ft & 15] = (ushort)(ClipFlags & 0xFFF);
+                Vi[(lower >> 16) & 15] = (ushort)(ClipFlags & 0xFFF);
                 break;
-            case 0x20: // B
-                return (uint)(nextPc + imm11 * 8);
-            case 0x21: // BAL
-                Vi[ft & 15] = (ushort)(((nextPc + 8) & 0x3FF8) >> 3);
-                return (uint)(nextPc + imm11 * 8);
-            case 0x24: // JR
-                return (uint)(Vi[fs & 15] << 3);
-            case 0x25: // JALR
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void ExecuteIntegerAlu(uint lower)
+    {
+        int ft = (int)(lower >> 16) & 15, fs = (int)(lower >> 11) & 15;
+        int fd = (int)(lower >> 6) & 31;
+        switch (lower & 63)
+        {
+            case 0x30: Vi[fd & 15] = (ushort)(Vi[fs] + Vi[ft]); break; // IADD
+            case 0x31: Vi[fd & 15] = (ushort)(Vi[fs] - Vi[ft]); break; // ISUB
+            case 0x32: // IADDI
             {
-                uint target = (uint)(Vi[fs & 15] << 3);
-                Vi[ft & 15] = (ushort)(((nextPc + 8) & 0x3FF8) >> 3);
-                return target;
+                int imm5 = (fd & 0x10) != 0 ? (fd | ~0x1F) : fd;
+                Vi[ft] = (ushort)(Vi[fs] + imm5);
+                break;
             }
-            case 0x28: if (Vi[fs & 15] == Vi[ft & 15]) return (uint)(nextPc + imm11 * 8); break; // IBEQ
-            case 0x29: if (Vi[fs & 15] != Vi[ft & 15]) return (uint)(nextPc + imm11 * 8); break; // IBNE
-            case 0x2C: if ((short)Vi[fs & 15] < 0) return (uint)(nextPc + imm11 * 8); break; // IBLTZ
-            case 0x2D: if ((short)Vi[fs & 15] > 0) return (uint)(nextPc + imm11 * 8); break; // IBGTZ
-            case 0x2E: if ((short)Vi[fs & 15] <= 0) return (uint)(nextPc + imm11 * 8); break; // IBLEZ
-            case 0x2F: if ((short)Vi[fs & 15] >= 0) return (uint)(nextPc + imm11 * 8); break; // IBGEZ
+            case 0x34: Vi[fd & 15] = (ushort)(Vi[fs] & Vi[ft]); break; // IAND
+            case 0x35: Vi[fd & 15] = (ushort)(Vi[fs] | Vi[ft]); break; // IOR
+        }
+    }
+
+    private uint ExecuteLower(uint lower, uint nextPc)
+    {
+        uint op = lower >> 25;
+        uint dest = (lower >> 21) & 0xFu;
+        int ft = (int)((lower >> 16) & 0x1F);
+        int fs = (int)((lower >> 11) & 0x1F);
+
+        switch (op)
+        {
+            case 4 or 5 or 8 or 9:
+                ExecuteInteger(lower);
+                break;
+            case >= 0x10 and <= 0x13 or 0x1C:
+                ExecuteClipFlags(lower);
+                break;
+            case >= 0x20 and <= 0x2F:
+                return ExecuteBranch(lower, nextPc);
 
             case 0x40: // Lower Special
             {
                 uint funct = lower & 0x3Fu;
                 switch (funct)
                 {
-                    case 0x30: Vi[fd & 15] = (ushort)(Vi[fs & 15] + Vi[ft & 15]); break; // IADD
-                    case 0x31: Vi[fd & 15] = (ushort)(Vi[fs & 15] - Vi[ft & 15]); break; // ISUB
-                    case 0x32: // IADDI
-                    {
-                        int imm5 = (fd & 0x10) != 0 ? (fd | ~0x1F) : fd;
-                        Vi[ft & 15] = (ushort)(Vi[fs & 15] + imm5);
+                    case 0x30 or 0x31 or 0x32 or 0x34 or 0x35:
+                        ExecuteIntegerAlu(lower);
                         break;
-                    }
-                    case 0x34: Vi[fd & 15] = (ushort)(Vi[fs & 15] & Vi[ft & 15]); break; // IAND
-                    case 0x35: Vi[fd & 15] = (ushort)(Vi[fs & 15] | Vi[ft & 15]); break; // IOR
                     case 0x3C:
                     case 0x3D:
                     case 0x3E:
