@@ -79,7 +79,8 @@ public sealed unsafe class EeJit
         uint target = state.BranchTarget;
         uint distance = state.Pc - target;
         if (distance is > 0 and <= 256 && _cache.TryGetValue(target, out var loop) &&
-            distance < loop.Code.Length * 4 && (loop.Code[^2] >> 26) is 4 or 5)
+            distance < loop.Code.Length * 4 && (loop.Code[^2] >> 26) is 4 or 5 &&
+            (short)loop.Code[^2] == 1 - loop.Code.Length)
         {
             int limit = Math.Min(maxInstructions, loop.Code.Length - (int)(distance >> 2));
             prefix = _interpreter.RunBlock(limit);
@@ -135,14 +136,17 @@ public sealed unsafe class EeJit
 
     private static bool IsStore(uint instr) => (instr >> 26) is 0x1F or 0x28 or 0x29 or 0x2B or 0x3F;
 
+    private static bool IsJump(uint instr) =>
+        (instr >> 26) is 2 or 3 || (instr & 0xFC00003Fu) is 8 or 9;
+
     private static int BlockLength(ReadOnlySpan<uint> words)
     {
         int n = 0;
         while (n < Math.Min(64, words.Length))
         {
             uint instr = words[n];
-            if (n > 0 && (instr >> 26) is 4 or 5 && (short)instr == -n - 1 &&
-                n + 1 < words.Length && CanCompileStraightLine(words[n + 1]) && !IsStore(words[n + 1]))
+            if ((IsJump(instr) || (instr >> 26) is 4 or 5) &&
+                n + 1 < words.Length && CanCompileStraightLine(words[n + 1]))
                 return n + 2;
             if (!CanCompileStraightLine(instr)) break;
             n++;
@@ -174,18 +178,54 @@ public sealed unsafe class EeJit
         il.Emit(OpCodes.Stloc, executedLocal);
         il.MarkLabel(loopStart);
 
-        // BlockLength has already validated the full sequence. Only a
-        // terminal self-branch and its delay slot require special handling.
-        bool loop = (code[^2] >> 26) is 4 or 5;
-        int body = loop ? code.Length - 2 : code.Length;
+        // A terminal transfer captures its destination before the delay slot.
+        bool jump = IsJump(code[^2]);
+        bool branch = (code[^2] >> 26) is 4 or 5;
+        int body = jump || branch ? code.Length - 2 : code.Length;
         for (; count < body; count++, pc += 4)
         {
             EmitInstruction(il, code[count], addrLocal, pageLocal);
-            if ((loop || count + 1 < body) && IsStore(code[count]))
+            if ((count + 1 < code.Length) && IsStore(code[count]))
                 EmitStoreGuard(il, pc + 4, count + 1, executedLocal, addrLocal, pageLocal, exitLabel);
         }
 
-        if (loop)
+        if (jump)
+        {
+            uint instr = code[^2];
+            uint op = instr >> 26;
+            var target = il.DeclareLocal(typeof(uint));
+            if (op == 0)
+                EmitLoadGprU32(il, (int)(instr >> 21) & 31);
+            else
+                il.Emit(OpCodes.Ldc_I4, (int)(((pc + 4) & 0xF0000000u) | ((instr & 0x03FFFFFFu) << 2)));
+            il.Emit(OpCodes.Stloc, target);
+
+            int link = op == 3 ? 31 : op == 0 && (instr & 63) == 9 ? (int)(instr >> 11) & 31 : 0;
+            if (link != 0)
+            {
+                EmitStoreGprAddress(il, link);
+                il.Emit(OpCodes.Ldc_I4, (int)(pc + 8));
+                il.Emit(OpCodes.Conv_I8);
+                il.Emit(OpCodes.Stind_I8);
+            }
+
+            EmitInstruction(il, code[^1], addrLocal, pageLocal);
+            il.Emit(OpCodes.Ldc_I4, code.Length);
+            il.Emit(OpCodes.Stloc, executedLocal);
+            EmitFieldAddr(il, BranchTargetOffset);
+            il.Emit(OpCodes.Ldloc, target);
+            il.Emit(OpCodes.Stind_I4);
+            EmitFieldAddr(il, PcOffset);
+            il.Emit(OpCodes.Ldloc, target);
+            il.Emit(OpCodes.Stind_I4);
+            EmitFieldAddr(il, NextPcOffset);
+            il.Emit(OpCodes.Ldloc, target);
+            il.Emit(OpCodes.Ldc_I4_4);
+            il.Emit(OpCodes.Add);
+            il.Emit(OpCodes.Stind_I4);
+            EmitCounters(il, executedLocal);
+        }
+        else if (branch)
         {
             uint instr = code[^2];
             uint op = instr >> 26;
@@ -216,16 +256,22 @@ public sealed unsafe class EeJit
             il.Emit(OpCodes.Ldloc, takenLocal);
             il.Emit(OpCodes.Brfalse, notTakenLabel);
             EmitFieldAddr(il, BranchTargetOffset);
-            il.Emit(OpCodes.Ldc_I4, unchecked((int)startPc));
+            uint target = unchecked(pc + 4 + (uint)((short)instr * 4));
+            il.Emit(OpCodes.Ldc_I4, (int)target);
             il.Emit(OpCodes.Stind_I4);
 
-            il.Emit(OpCodes.Ldloc, executedLocal);
-            il.Emit(OpCodes.Ldc_I4, iterInstrs);
-            il.Emit(OpCodes.Add);
-            il.Emit(OpCodes.Ldarg_2);
-            il.Emit(OpCodes.Ble, loopStart);
+            // A delay-slot store can replace this block. Return to the
+            // dispatcher for byte validation before executing it again.
+            if (target == startPc && !IsStore(delayInstr))
+            {
+                il.Emit(OpCodes.Ldloc, executedLocal);
+                il.Emit(OpCodes.Ldc_I4, iterInstrs);
+                il.Emit(OpCodes.Add);
+                il.Emit(OpCodes.Ldarg_2);
+                il.Emit(OpCodes.Ble, loopStart);
+            }
 
-            EmitSetPcAndCounters(il, startPc, executedLocal);
+            EmitSetPcAndCounters(il, target, executedLocal);
             il.Emit(OpCodes.Br, exitLabel);
 
             il.MarkLabel(notTakenLabel);
@@ -627,6 +673,11 @@ public sealed unsafe class EeJit
         EmitFieldAddr(il, NextPcOffset);
         il.Emit(OpCodes.Ldc_I4, unchecked((int)(newPc + 4))); il.Emit(OpCodes.Stind_I4);
 
+        EmitCounters(il, executedLocal);
+    }
+
+    private static void EmitCounters(ILGenerator il, LocalBuilder executedLocal)
+    {
         EmitFieldAddr(il, CountOffset);
         il.Emit(OpCodes.Dup);
         il.Emit(OpCodes.Ldind_U4);

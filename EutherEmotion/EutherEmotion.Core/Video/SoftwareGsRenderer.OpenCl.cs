@@ -9,6 +9,9 @@ public sealed partial class SoftwareGsRenderer
         Vector128.IsHardwareAccelerated && Environment.GetEnvironmentVariable("EUTHEREMOTION_GPU") == "1";
     private OpenClPalette? _gpu;
     private long _gpuBatches;
+    public long GpuReusedBytes { get { Flush(); return _gpu?.ReusedBytes ?? 0; } }
+    public long GpuFilledBytes { get { Flush(); return _gpu?.FilledBytes ?? 0; } }
+    public long GpuUploadedBytes { get { Flush(); return _gpu?.UploadedBytes ?? 0; } }
     public long GpuBatchCount { get { Flush(); return _gpuBatches; } }
 
     // Blittable, 32-bit fields only. See Palette.cl for the matching declarations.
@@ -123,7 +126,18 @@ public sealed partial class SoftwareGsRenderer
     private sealed unsafe class OpenClPalette(int capacity) : IDisposable
     {
         public readonly PaletteTriangle[] Triangles = new PaletteTriangle[capacity];
-        private readonly byte[] _result = new byte[VramSize];
+        // GS surfaces start on 256-byte boundaries. Keep a byte-exact mirror
+        // of initialized device blocks, including the last draw's readback.
+        private readonly byte[] _mirror = new byte[VramSize];
+        private readonly byte[] _valid = new byte[VramSize / 256];
+        public long ReusedBytes, FilledBytes, UploadedBytes;
+
+        public void Reset()
+        {
+            Array.Clear(_valid);
+            ReusedBytes = FilledBytes = UploadedBytes = 0;
+        }
+
         private nint _context, _queue, _program, _kernel, _ram, _maps, _batch, _colors;
 
         private static void Check(int error, [System.Runtime.CompilerServices.CallerArgumentExpression("error")] string? call = null)
@@ -179,6 +193,37 @@ public sealed partial class SoftwareGsRenderer
         private void QueueUpload(nint buffer, uint offset, int size, void* src) =>
             Check(clEnqueueWriteBuffer(_queue, buffer, 0, offset, (nuint)size, src, 0, 0, 0));
 
+        // IndependentRows guarantees disjoint, bounded inputs. Compare actual
+        // bytes because callers can mutate VRAM directly through the public span.
+        private void PrepareSurface(byte* ram, uint offset, int size, bool readBack)
+        {
+            var valid = _valid.AsSpan((int)offset / 256, size / 256);
+            var source = new ReadOnlySpan<byte>(ram + offset, size);
+            var mirror = _mirror.AsSpan((int)offset, size);
+            if (!valid.Contains((byte)0) && source.SequenceEqual(mirror))
+            {
+                ReusedBytes += size;
+                return;
+            }
+
+            var words = MemoryMarshal.Cast<byte, uint>(source);
+            uint pattern = words[0];
+            if (!words.ContainsAnyExcept(pattern))
+            {
+                Check(clEnqueueFillBuffer(_queue, _ram, &pattern, sizeof(uint), offset, (nuint)size, 0, 0, 0));
+                FilledBytes += size;
+            }
+            else
+            {
+                QueueUpload(_ram, offset, size, ram + offset);
+                UploadedBytes += size;
+            }
+            // Read-only inputs have no later readback. A failed submission
+            // discards this entire OpenCL instance before the next draw.
+            if (!readBack) source.CopyTo(mirror);
+            valid.Fill(1);
+        }
+
         public void Draw(byte[] ram, int right, int bottom, PaletteState g, uint[] palette8)
         {
             int columns = (right >> 6) + 1;
@@ -195,7 +240,7 @@ public sealed partial class SoftwareGsRenderer
 
             // This in-order queue needs only one host wait, on the last read.
             // Keep every managed pointer pinned until all commands have finished.
-            fixed (byte* src = ram, dst = _result)
+            fixed (byte* src = ram, dst = _mirror)
             fixed (uint* colors = palette8)
             fixed (PaletteTriangle* batch = Triangles)
             {
@@ -203,14 +248,14 @@ public sealed partial class SoftwareGsRenderer
                 {
                     if (g.EightBit != 0 || g.WriteDepth != 0)
                         QueueUpload(_colors, 0, 256 * sizeof(uint), colors);
-                    QueueUpload(_ram, fb, bytes, src + fb);
-                    QueueUpload(_ram, zb, zBytes, src + zb);
-                    QueueUpload(_ram, g.Tex, texBytes, src + g.Tex);
+                    PrepareSurface(src, fb, bytes, true);
+                    PrepareSurface(src, zb, zBytes, g.WriteDepth != 0);
+                    PrepareSurface(src, g.Tex, texBytes, false);
                     QueueUpload(_batch, 0, g.Count * sizeof(PaletteTriangle), batch);
                     Check(clEnqueueNDRangeKernel(_queue, _kernel, 2, null, size, null, 0, 0, 0));
                     if (g.WriteDepth != 0)
-                        Check(clEnqueueReadBuffer(_queue, _ram, 0, zb, (nuint)zBytes, dst + bytes, 0, 0, 0));
-                    Check(clEnqueueReadBuffer(_queue, _ram, 1, fb, (nuint)bytes, dst, 0, 0, 0));
+                        Check(clEnqueueReadBuffer(_queue, _ram, 0, zb, (nuint)zBytes, dst + zb, 0, 0, 0));
+                    Check(clEnqueueReadBuffer(_queue, _ram, 1, fb, (nuint)bytes, dst + fb, 0, 0, 0));
                 }
                 catch
                 {
@@ -220,9 +265,9 @@ public sealed partial class SoftwareGsRenderer
                 }
             }
             // Publish both surfaces together so CPU fallback sees pristine VRAM.
-            _result.AsSpan(0, bytes).CopyTo(ram.AsSpan((int)fb));
+            _mirror.AsSpan((int)fb, bytes).CopyTo(ram.AsSpan((int)fb));
             if (g.WriteDepth != 0)
-                _result.AsSpan(bytes, zBytes).CopyTo(ram.AsSpan((int)zb));
+                _mirror.AsSpan((int)zb, zBytes).CopyTo(ram.AsSpan((int)zb));
         }
 
         public void Dispose()
@@ -247,6 +292,7 @@ public sealed partial class SoftwareGsRenderer
         [DllImport(Cl)] private static extern nint clCreateKernel(nint program, string name, out int err);
         [DllImport(Cl)] private static extern nint clCreateBuffer(nint context, ulong flags, nuint size, nint host, out int err);
         [DllImport(Cl)] private static extern int clSetKernelArg(nint kernel, uint index, nuint size, void* value);
+        [DllImport(Cl)] private static extern int clEnqueueFillBuffer(nint queue, nint buffer, void* pattern, nuint patternSize, nuint offset, nuint size, uint n, nint events, nint result);
         [DllImport(Cl)] private static extern int clFinish(nint queue);
         [DllImport(Cl)] private static extern int clEnqueueWriteBuffer(nint queue, nint buffer, uint block, nuint offset, nuint size, void* src, uint n, nint events, nint result);
         [DllImport(Cl)] private static extern int clEnqueueReadBuffer(nint queue, nint buffer, uint block, nuint offset, nuint size, void* dst, uint n, nint events, nint result);

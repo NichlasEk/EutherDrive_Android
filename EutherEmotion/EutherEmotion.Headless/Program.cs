@@ -215,7 +215,7 @@ internal static class Program
         double mips = sw.Elapsed.TotalSeconds > 0 ? (executed / sw.Elapsed.TotalSeconds) / 1_000_000.0 : 0;
         uint epc;
         unsafe { epc = ps2.Ee.State.Cop0[Cop0Reg.Epc]; }
-        if (threadedGs) Console.WriteLine($"GS parallel batches={renderer.ParallelBatchCount} gpu={renderer.GpuBatchCount}");
+        if (threadedGs) Console.WriteLine($"GS parallel batches={renderer.ParallelBatchCount} gpu={renderer.GpuBatchCount} uploadedBytes={renderer.GpuUploadedBytes} reusedBytes={renderer.GpuReusedBytes} filledBytes={renderer.GpuFilledBytes}");
         if (ps2.UseJit) Console.WriteLine($"EE JIT blocks={ps2.Jit.CompiledBlockCount} generated={ps2.Jit.BlocksGenerated} instructions={ps2.Jit.CompiledInstructions}");
         Console.WriteLine($"Stopped: executed={executed:N0} instructions in {sw.Elapsed.TotalMilliseconds:F2} ms ({mips:F2} MIPS), EE_PC=0x{ps2.Ee.State.Pc:X8}, EPC=0x{epc:X8}, IOP_PC=0x{ps2.Iop.Pc:X8}, SIF(msflg=0x{ps2.Sif.MsFlg:X}, smflg=0x{ps2.Sif.SmFlg:X}, ctrl=0x{ps2.Sif.Ctrl:X}), VU1_Kicks={ps2.Vu1.XgKicks}, GS_Prims={(ps2.Gs as EutherEmotion.Core.Video.SoftwareGsRenderer)?.PrimitivesDrawn ?? 0}, Halted={ps2.Ee.State.Halted}");
         if (logMmio)

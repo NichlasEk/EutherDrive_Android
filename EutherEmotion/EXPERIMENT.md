@@ -1169,3 +1169,53 @@ två processorer utan SIMD samt dold OpenCL-drivrutin. PS2-lösningen byggde
 utan varningar eller fel. UI-bygget hade 504 varningar och noll fel.
 PS2-kärnans SHA-256 i UI matchade slutprovet. Ingen ny mätning i öppet
 fönster eller på Android ingår.
+
+## 2026-12-12 – Återanvändning av GS-ytor och kompilerade EE-anrop
+
+OpenCL behåller innehållet i grafikminnet mellan ritgrupper. För varje yta
+jämför kärnan aktuella byte med en lokal kopia av grafikkortets innehåll.
+En giltighetsmarkering per 256 byte täcker även texturer som börjar mitt
+på en sida. Vid en direkt ändring genom VRAM-vyn laddas ytan upp igen
+eller fylls på kortet om alla 32-bitarsord är lika. Skrivna ytor läses
+fortfarande tillbaka efter varje grupp så att CPU-renderaren kan ta över.
+
+I grafikspåret för bildruta 3 701–3 770 kördes 140 grupper på RTX 4090.
+Av 236 257 280 byte för färg, djup och texturer laddades 109 051 904 upp,
+120 422 400 fylldes på grafikkortet och 6 782 976 återanvändes direkt.
+Det minskade uppladdningen av dessa ytor med 54 procent. Räknarna i
+`--threaded-gs` omfattar varken paletter, trianglar eller återläsning.
+Alla tre grafikspår gav samma VRAM-hash som tidigare.
+
+EE-profilen visade återkommande anrop och returer i tolkad kod. JIT
+hanterar nu J, JAL, JR, JALR samt BEQ och BNE till andra block. Målet
+läses före instruktionen i fördröjningsplatsen. En skrivning där tvingar
+fram ny kodkontroll även vid hopp tillbaka till samma block.
+
+Ett syntetiskt anropsprov körde 100 000 omgångar à 256 instruktioner.
+Slingan innehöll JAL, JR, BNE, fyra ADDIU och en SW i returens
+fördröjningsplats. Körordningen var gammal, ny, ny, gammal med fyra
+mätningar per process. Efter första uppvärmningen i varje process blev
+medianerna 311 respektive 189 ms för gammal och ny kod. Slutadress och
+lagrat värde stämde. Det här provet isolerar korta anrop.
+
+Gradius V med samma styrsekvens, Ps2Adapter utan fönster, OpenCL på.
+En körning per version utan profilerare, ny följd av gammal. DLL-filerna
+verifierades med SHA-256. En felaktigt startad kontroll avbröts och uteslöts.
+
+| Mätning | bff35f1e | Ny kärna |
+| --- | ---: | ---: |
+| 3 800 bildrutor | 110,14 s | 113,38 s |
+| 2 001–2 500 | 33,9 bilder/s | 33,3 bilder/s |
+| 3 401–3 700 | 20,7 bilder/s | 20,9 bilder/s |
+| Kompilerade EE-instruktioner | 154 894 454 | 308 215 924 |
+
+Samtliga 38 sparade BGRA-bilder och ljudhashar för 38 block om 100
+bildrutor matchade. Båda körde 1 316 GPU-grupper och 962 144 169 VU1-par
+utan träff på steggränsen. Totaltiden ökade 2,9 procent i detta prov.
+Bakgrundslasten varierade. Ingen säker vinst för spelet kan utläsas.
+Nästa jämförelse bör mäta EE- och GS-ändringarna separat.
+
+66 av 66 tester godkända i standardläge, med obligatorisk GPU, med två
+processorer utan SIMD samt med dold OpenCL-drivrutin. PS2-lösningen byggde
+utan varningar eller fel. UI byggde med 504 varningar och noll fel och
+innehöll samma PS2-kärna som spelprovet. Android har inte provats här.

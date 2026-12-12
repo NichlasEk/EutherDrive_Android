@@ -467,6 +467,51 @@ internal static unsafe class Program
         }
     }
 
+    private static void TestGpuSurfaceReuse()
+    {
+        using var fast = new Core.Video.SoftwareGsRenderer(threaded: true);
+        using var reference = new Core.Video.SoftwareGsRenderer();
+        const int texture = 0x3001 * 256;
+        bool requireGpu = Environment.GetEnvironmentVariable("EUTHEREMOTION_REQUIRE_GPU") == "1";
+        for (int pass = 0; pass < 4; pass++)
+        {
+            foreach (var gs in new[] { fast, reference })
+            {
+                if (pass == 0 || pass == 3)
+                {
+                    gs.Reset();
+                    AssertEq(gs.GpuReusedBytes + gs.GpuFilledBytes + gs.GpuUploadedBytes, 0L, "Reset transfers");
+                    BinaryPrimitives.WriteUInt32LittleEndian(gs.Vram.Slice(0x3800 * 256), 0x80804020);
+                    BinaryPrimitives.WriteUInt32LittleEndian(gs.Vram.Slice(0x3800 * 256 + 4), 0x80204080);
+                    gs.WriteInternalRegister(0x4C, (0xFF000000ul << 32) | (6ul << 16));
+                    gs.WriteInternalRegister(0x4E, 256 | (10ul << 24) | (1ul << 32));
+                    gs.WriteInternalRegister(0x47, gs == fast ? 0x5000Dul : 0x5000Ful);
+                    gs.WriteInternalRegister(0, 0x1B);
+                    gs.WriteInternalRegister(6, 0x3001ul | (4ul << 14) | (0x14ul << 20) |
+                        (8ul << 26) | (8ul << 30) | (1ul << 34) | (0x3800ul << 37) | (1ul << 61));
+                }
+                if (pass == 2)
+                {
+                    gs.Vram[texture] = 1;
+                    gs.Vram[0] ^= 1;
+                    gs.Vram[256 * 8192] = 1;
+                }
+                gs.WriteInternalRegister(1, 0x3F80000080808080ul);
+                for (int i = 0; i < 4; i++)
+                {
+                    gs.WriteInternalRegister(5, 1ul << 32);
+                    gs.WriteInternalRegister(5, (1ul << 32) | (250ul << 4));
+                    gs.WriteInternalRegister(5, (1ul << 32) | (250ul << 20));
+                }
+            }
+            Assert(fast.Vram.SequenceEqual(reference.Vram), $"Surface reuse pass {pass}");
+            if (!requireGpu) continue;
+            Assert(fast.GpuFilledBytes > 0, "Uniform surfaces filled");
+            AssertEq(fast.GpuReusedBytes, pass is 1 or 2 ? fast.GpuFilledBytes : 0L, "Exact surface reuse");
+            AssertEq(fast.GpuUploadedBytes, pass == 2 ? fast.GpuFilledBytes : 0L, "Direct writes invalidate all surfaces");
+        }
+    }
+
     private static void TestPaletteDepth()
     {
         using var fast = new Core.Video.SoftwareGsRenderer(threaded: true);
@@ -1219,6 +1264,7 @@ internal static unsafe class Program
         Run("GS depth blocks and alias fallback", TestGsDepthBlocks);
         Run("GS solid blend spans match scalar pixels", TestSolidBlendSpans);
         Run("GS indexed tiles match general rasterizer", TestIndexedTiles);
+        Run("GS GPU surface reuse and direct VRAM writes", TestGpuSurfaceReuse);
         Run("GS read-only depth and additive indexed shading", TestPaletteDepth);
         Run("GS indexed spans match general rasterizer", TestIndexedSpans);
         Run("GS source alpha matches channel arithmetic", TestGsBlend);
@@ -1261,6 +1307,7 @@ internal static unsafe class Program
         Run("SPU2 final ADPCM block and audio history", TestSpuHistory);
         Run("SPU2 48-voice PS-ADPCM decoder & stereo mixer", TestSpu2Adpcm);
         Run("SIO2 DualShock 2 Port 0 controller protocol", TestDualShock2Sio2);
+        Run("EE JIT jumps, links and conditional transfers", TestJitTransfers);
         Run("EE JIT partial slices, trace and code changes", TestJitSlices);
         Run("EE JIT store loop and code alias", TestJitStoreLoop);
         Run("EE JIT quadword loop and delay slot", TestJitQuadwordLoop);
@@ -1823,6 +1870,55 @@ internal static unsafe class Program
         AssertEq(sio2.Read32(0x1F80_8264u), 0x5Au, "DS2 header");
         AssertEq(sio2.Read32(0x1F80_8264u), (uint)(0xFF & ~(1 << 3)), "DS2 Start pressed");
         AssertEq(sio2.Read32(0x1F80_8264u), (uint)(0xFF & ~(1 << 6)), "DS2 Cross pressed");
+    }
+
+    private static void TestJitTransfers()
+    {
+        using var ps2 = new Ps2System();
+        const uint entry = 0x80010000;
+        var cpu = ps2.Ee;
+        var reference = new EeInterpreter(ps2.Bus);
+        foreach (var (transfer, delay) in new (uint, uint)[]
+        {
+            (0x08004010, EncodeI(9, 8, 8, 1)), // J
+            (0x0C004010, EncodeI(9, 31, 8, 1)), // JAL exposes signed link
+            ((8u << 21) | 8, EncodeI(9, 8, 8, 4)), // JR captures old value
+            ((8u << 21) | (8u << 11) | 9, EncodeI(9, 8, 9, 1)), // JALR rd == rs
+            (EncodeI(4, 8, 9, 5), EncodeI(9, 8, 9, 0)),
+            (EncodeI(5, 8, 9, -4), EncodeI(9, 9, 8, 0)),
+        })
+        {
+            ps2.Reset();
+            ps2.Bus.Write32(entry, transfer);
+            ps2.Bus.Write32(entry + 4, delay);
+            for (int i = 0; i < 36; i++)
+            {
+                cpu.Reset(entry);
+                cpu.State.WriteGprU64(8, entry + 64);
+                cpu.State.WriteGprU64(9, entry + 64 + ((ulong)(i & 1) << 32));
+                reference.State = cpu.State;
+                reference.Step();
+                reference.Step();
+                AssertEq(ps2.Jit.RunBlock(2), 2, "Transfer budget");
+                EeState actual = cpu.State, expected = reference.State;
+                Assert(new ReadOnlySpan<byte>(&actual, sizeof(EeState)).SequenceEqual(
+                    new ReadOnlySpan<byte>(&expected, sizeof(EeState))), $"Transfer {transfer:X8} iteration {i}");
+            }
+            Assert(ps2.Jit.CompiledInstructions > 0, "Transfer ran compiled");
+        }
+
+        // A store in the delay slot can replace the branch itself.
+        ps2.Reset();
+        cpu.Reset(entry);
+        ps2.Bus.Write32(entry, EncodeI(4, 0, 0, -1));
+        ps2.Bus.Write32(entry + 4, EncodeI(0x2B, 8, 9, 0));
+        cpu.State.WriteGprU64(8, 0x200000);
+        cpu.State.WriteGprU64(9, EncodeI(9, 0, 10, 7));
+        for (int i = 0; i < 32; i++) ps2.Jit.RunBlock(2);
+        AssertEq(ps2.Jit.CompiledInstructions, 2L, "Compiled delay-slot store");
+        cpu.State.WriteGprU64(8, entry & 0x1FFFFFFF);
+        ps2.Jit.RunBlock(4);
+        AssertEq(cpu.State.ReadGprS32(10), 7, "Re-fetch after aliased delay-slot store");
     }
 
     private static void TestJitSlices()

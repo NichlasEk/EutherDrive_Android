@@ -164,6 +164,7 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         _vCount = 0;
         _trxActive = false;
         _primitivesDrawn = _parallelBatches = _gpuBatches = 0;
+        _gpu?.Reset();
         SignalCount = 0;
         FinishCount = 0;
     }
