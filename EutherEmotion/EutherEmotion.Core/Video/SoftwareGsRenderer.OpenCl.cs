@@ -22,7 +22,7 @@ public sealed partial class SoftwareGsRenderer
         public int X0, Y0, X1, Y1, X2, Y2, Sign, Area, Min0, Min1, Min2;
         public uint Z0, Z1, Z2;
         public float S0, T0, Q0, S1, T1, Q1, S2, T2, Q2;
-        public int Additive;
+        public int BlendEnabled;
         public fixed uint Colors[16];
     }
 
@@ -30,17 +30,26 @@ public sealed partial class SoftwareGsRenderer
     private struct PaletteState
     {
         public uint Fb, Zb, Tex;
-        public int Stride, ZMap, Tw, Th, TexStride, Count, Top, EightBit, WriteDepth;
+        public int Stride, ZMap, Tw, Th, TexStride, Count, Top, EightBit, WriteDepth, Z24, AlphaRef, Blend, Fix;
     }
 
     // Called only after IndependentRows proved non-overlap and page bounds.
     private unsafe bool TryGpuPalette(int ctx)
     {
         if (!_useGpu || _estimatedPixels < 65536 || (EffectivePrim & 0x110) != 0x10 ||
-            _texPsm[ctx] is not (0x13 or 0x14) || _testReg[ctx] != 0x5000D ||
-            _zFormat[ctx] is not (0x32 or 0x3A) || _fbMask[ctx] != 0xFF000000) return false;
+            _texPsm[ctx] is not (0x13 or 0x14)) return false;
         bool writeDepth = !_zbufMask[ctx], eightBit = _texPsm[ctx] == 0x13;
-        if (writeDepth)
+        bool z24 = _zFormat[ctx] == 0x31;
+        if (z24)
+        {
+            // GEQUAL with RGB_ONLY on alpha failure. Z24 shares the color
+            // page layout and preserves the high byte of every depth word.
+            if ((_testReg[ctx] & 0x7F00F) != 0x5300B || _fbMask[ctx] != 0 ||
+                _texTcc[ctx] != 1 || _texTfx[ctx] != 0) return false;
+        }
+        else if (_testReg[ctx] != 0x5000D || _zFormat[ctx] is not (0x32 or 0x3A) ||
+                 _fbMask[ctx] != 0xFF000000) return false;
+        else if (writeDepth)
         {
             // Returning both surfaces costs more than CPU bands on sparse
             // draws. Reserve writable Z for larger batches.
@@ -56,7 +65,7 @@ public sealed partial class SoftwareGsRenderer
         for (int i = 0; i < _triangleCount; i++)
         {
             ref readonly var t = ref _triangles![i];
-            if (writeDepth ? t.A.A != 128 || t.B.A != 128 || t.C.A != 128
+            if ((writeDepth || z24) ? t.A.A != 128 || t.B.A != 128 || t.C.A != 128
                 : Color(t.A) != Color(t.C) || Color(t.B) != Color(t.C)) return false;
             if (t.Area > 1 << 24 ||
                 !Safe(t.A) || !Safe(t.B) || !Safe(t.C)) return false;
@@ -71,7 +80,7 @@ public sealed partial class SoftwareGsRenderer
             }
             // Neutral modulation applies CSA and CSM ordering while preserving
             // the texel. The kernel modulates it after interpolating RGB.
-            if (writeDepth)
+            if (writeDepth || z24)
                 ShadePalette(ctx, new Vertex { R = 128, G = 128, B = 128, A = 128 },
                     _palette8.AsSpan(0, eightBit ? 256 : 16), false);
             for (int i = 0; i < _triangleCount; i++)
@@ -80,7 +89,7 @@ public sealed partial class SoftwareGsRenderer
                 var (a, b, c) = (t.A, t.B, t.C);
                 PaletteTriangle p = new()
                 {
-                    Additive = t.Blend ? 1 : 0,
+                    BlendEnabled = t.Blend ? 1 : 0,
                     Left = t.Left, Right = t.Right, Top = t.Top, Bottom = t.Bottom,
                     X0 = a.X, Y0 = a.Y, X1 = b.X, Y1 = b.Y, X2 = c.X, Y2 = c.Y,
                     Sign = t.Flip ? -1 : 1, Area = (int)t.Area,
@@ -92,7 +101,7 @@ public sealed partial class SoftwareGsRenderer
                     S1 = b.S, T1 = b.T, Q1 = b.Q,
                     S2 = c.S, T2 = c.T, Q2 = c.Q
                 };
-                if (writeDepth)
+                if (writeDepth || z24)
                 {
                     p.Colors[0] = Color(a);
                     p.Colors[1] = Color(b);
@@ -107,7 +116,9 @@ public sealed partial class SoftwareGsRenderer
                 Stride = _fbWidth[ctx] >> 6, ZMap = _zFormat[ctx] == 0x32 ? 2048 : 6144,
                 Tw = _texWidth[ctx], Th = _texHeight[ctx], TexStride = _texBufWidth[ctx] >> 7,
                 Count = _triangleCount, Top = _top, EightBit = eightBit ? 1 : 0,
-                WriteDepth = writeDepth ? 1 : 0
+                WriteDepth = writeDepth ? 1 : 0, Z24 = z24 ? 1 : 0,
+                AlphaRef = (byte)(_testReg[ctx] >> 4), Blend = (byte)_alphaReg[ctx],
+                Fix = (byte)(_alphaReg[ctx] >> 32)
             }, _palette8);
             _gpuBatches++;
             return true;
@@ -228,9 +239,10 @@ public sealed partial class SoftwareGsRenderer
         {
             int columns = (right >> 6) + 1;
             int bytes = ((bottom >> 5) * g.Stride + columns) * 8192;
-            int zBytes = ((bottom >> 6) * g.Stride + columns) * 8192;
+            int zShift = g.Z24 != 0 ? 5 : 6;
+            int zBytes = ((bottom >> zShift) * g.Stride + columns) * 8192;
             int fbSkip = (g.Top >> 5) * g.Stride * 8192;
-            int zSkip = (g.Top >> 6) * g.Stride * 8192;
+            int zSkip = (g.Top >> zShift) * g.Stride * 8192;
             uint fb = g.Fb + (uint)fbSkip, zb = g.Zb + (uint)zSkip;
             bytes -= fbSkip;
             zBytes -= zSkip;
@@ -246,7 +258,7 @@ public sealed partial class SoftwareGsRenderer
             {
                 try
                 {
-                    if (g.EightBit != 0 || g.WriteDepth != 0)
+                    if (g.EightBit != 0 || g.WriteDepth != 0 || g.Z24 != 0)
                         QueueUpload(_colors, 0, 256 * sizeof(uint), colors);
                     PrepareSurface(src, fb, bytes, true);
                     PrepareSurface(src, zb, zBytes, g.WriteDepth != 0);

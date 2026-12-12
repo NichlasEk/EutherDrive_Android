@@ -1912,3 +1912,30 @@ Vid växelvis uppspelning av samma två bilder (gammal, ny, gammal,
 ny) sjönk mediantiden för bildparet från 711 till 396,5 ms. Varje
 omgång hade två uppvärmningar och sex mätningar. Alla 32 uppspelningar
 matchade grafikminnet byte för byte.
+
+## 2026-12-12 – God of War II, OpenCL med Z24 och alfakanal i PSMT8H
+
+Vid återspelning av menybilderna 299–300 gick en stor del av tiden åt
+till texturerade trianglar med 24-bitars djup och ett pass som bara
+ändrar alfakanalen. Ett försök med åtta projicerade pixlar åt gången
+på CPU gav ingen tydlig ytterligare vinst och togs bort.
+
+Med EUTHEREMOTION_GPU=1 kan OpenCL nu behandla separata färg-, djup-
+och texturytor med Z24, GEQUAL och RGB_ONLY vid underkänt alfatest.
+Varje pixel följer triangelordningen och bevarar djupordets övre byte.
+PSMT8H med återkoppling till samma yta körs på CPU i ursprunglig ordning.
+Det nya alfapasset läser varje palettindex direkt innan pixeln ändras.
+
+På RTX 4090 kördes 36 grupper på GPU per återspelat bildpar. Alla åtta
+slutkörningar matchade hela referensminnet på 4 MiB. Mediantiden efter
+två uppvärmningar var 173 ms för bildparet mot 274 ms före ändringarna.
+I adapterkörningen tog menybilderna 270–300 i snitt 147 ms per bild
+med GPU och 215 ms med CPU. Tidigare bygge gav 197 ms. Belastningen
+varierade mellan körningarna. Vid 270, 280, 290 och 300 var bilderna
+byteidentiska med föregående bygge i båda lägena.
+
+Gradius V matchade vid 300, 400 och 500. Alla 85 tester passerade med
+obligatorisk GPU, med CPU och med DOTNET_EnableHWIntrinsic=0. Release
+byggde utan varningar. UI visade menyn med samma kärna och en aktiv
+GPU-process. UI-provet hade 5 GiB processgräns och 2 GiB hanterad heap.
+Mätningarna gäller huvudmenyn. Spel efter menyn återstår att verifiera.

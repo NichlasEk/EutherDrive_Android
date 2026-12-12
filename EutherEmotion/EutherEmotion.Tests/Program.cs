@@ -669,6 +669,75 @@ internal static unsafe class Program
         }
     }
 
+    private static void TestIndexedZ24()
+    {
+        using var fast = new Core.Video.SoftwareGsRenderer(threaded: true);
+        using var reference = new Core.Video.SoftwareGsRenderer();
+        bool requireGpu = Environment.GetEnvironmentVariable("EUTHEREMOTION_REQUIRE_GPU") == "1";
+        foreach (bool readOnly in new[] { false, true })
+        foreach (uint psm in new uint[] { 0x13, 0x14 })
+        foreach (ulong blend in new ulong[] { 0x44, 0x48, 0x42, 0x2000000021 })
+        {
+            foreach (var gs in new[] { fast, reference })
+            {
+                gs.Reset();
+                new Random(410).NextBytes(gs.Vram);
+                gs.WriteInternalRegister(0x4C, 6ul << 16);
+                gs.WriteInternalRegister(0x4E, 0x01000100ul | (readOnly ? 1ul << 32 : 0));
+                // Alpha >= 96 is equivalent to > 95. Use the latter to
+                // force the reference renderer through its general path.
+                gs.WriteInternalRegister(0x47, gs == fast ? 0x5360Bul : 0x535FDul);
+                gs.WriteInternalRegister(0x42, blend);
+                gs.WriteInternalRegister(6, 0x3000ul | (4ul << 14) | ((ulong)psm << 20) |
+                    (8ul << 26) | (8ul << 30) | (1ul << 34) | (0x3800ul << 37) | (1ul << 61));
+                void Vertex(int x, int y, float q, uint rgb, uint depth)
+                {
+                    uint s = BitConverter.SingleToUInt32Bits(q * (x / 312f));
+                    uint t = BitConverter.SingleToUInt32Bits(q * (y / 288f));
+                    gs.WriteInternalRegister(2, s | ((ulong)t << 32));
+                    gs.WriteInternalRegister(1, rgb | 0x80000000u | ((ulong)BitConverter.SingleToUInt32Bits(q) << 32));
+                    gs.WriteInternalRegister(5, (uint)((x << 4) | (y << 20)) | ((ulong)depth << 32));
+                }
+                foreach (uint prim in new uint[] { 0x1B, 0x5B })
+                {
+                    gs.WriteInternalRegister(0, prim);
+                    Vertex(0, 40, 1, 0x44AB17, 0x7F8844);
+                    Vertex(316, 40, 0.5f, 0xEE2233, 0xFFFFFF);
+                    Vertex(0, 302, 2, 0x237FA0, 0x7F0022);
+                }
+            }
+            Assert(fast.Vram.SequenceEqual(reference.Vram), $"Z24 PSM {psm:X}, blend {blend:X}, masked {readOnly}");
+            if (requireGpu) AssertEq(fast.GpuBatchCount, 1L, "Z24 GPU submission");
+        }
+    }
+
+    private static void TestAlphaFeedback()
+    {
+        using var fast = new Core.Video.SoftwareGsRenderer(threaded: true);
+        using var reference = new Core.Video.SoftwareGsRenderer();
+        foreach (var gs in new[] { fast, reference })
+        {
+            gs.Reset();
+            new Random(890).NextBytes(gs.Vram);
+            gs.WriteInternalRegister(0x4C, (0xFFFFFFul << 32) | (4ul << 16));
+            gs.WriteInternalRegister(0x4E, 1ul << 32);
+            gs.WriteInternalRegister(0x47, gs == fast ? 0x30000ul : 0x30003ul);
+            gs.WriteInternalRegister(6, (4ul << 14) | (0x1Bul << 20) | (8ul << 26) |
+                (8ul << 30) | (1ul << 34) | (0x3800ul << 37) | (1ul << 61));
+            gs.WriteInternalRegister(0, 0x153);
+            void Vertex(uint x, uint y, uint u, uint v, uint alpha)
+            {
+                gs.WriteInternalRegister(1, alpha << 24);
+                gs.WriteInternalRegister(3, (u << 4) | (v << 20));
+                gs.WriteInternalRegister(5, (x << 4) | (y << 20));
+            }
+            Vertex(2, 0, 0, 0, 0);
+            Vertex(256, 0, 254, 0, 128);
+            Vertex(2, 240, 0, 240, 255);
+        }
+        Assert(fast.Vram.SequenceEqual(reference.Vram), "PSMT8H live alpha feedback and interpolation");
+    }
+
     private static void TestPaletteDepth()
     {
         using var fast = new Core.Video.SoftwareGsRenderer(threaded: true);
@@ -1685,6 +1754,8 @@ internal static unsafe class Program
         Run("GS solid blend spans match scalar pixels", TestSolidBlendSpans);
         Run("GS indexed tiles match general rasterizer", TestIndexedTiles);
         Run("GS GPU surface reuse and direct VRAM writes", TestGpuSurfaceReuse);
+        Run("GS indexed Z24 blend and RGB_ONLY", TestIndexedZ24);
+        Run("GS PSMT8H alpha feedback", TestAlphaFeedback);
         Run("GS read-only depth and additive indexed shading", TestPaletteDepth);
         Run("GS indexed rows cross VRAM boundary", TestIndexedRowWrap);
         Run("GS triangle CLUT reload, offset and layout changes", TestTriangleClutChanges);

@@ -1073,7 +1073,7 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         if (flip) area = -area;
 
         bool blend = (EffectivePrim & 0x40) != 0;
-        if (_texPsm[ctx] is 0x13 or 0x14) PrepareIndexedClut(ctx);
+        if (_texPsm[ctx] is 0x13 or 0x14 or 0x1B) PrepareIndexedClut(ctx);
         if (_triangles == null)
         {
             DrawRows(ctx, v0, v1, v2, minX, maxX, minY, maxY, area, flip, blend);
@@ -1391,6 +1391,34 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         }
     }
 
+    // PSMT8H uses the high byte of a 32-bit pixel as a palette index.
+    // When only alpha is writable, RGB interpolation and blending are dead.
+    // Read each index immediately before writing, including for self-feedback.
+    private void DrawAlphaSpan(int ctx, in Vertex a, in Vertex b, in Vertex c,
+        int x, int end, int y, int e0, int e1, int e2, int dx0, int dx1, int dx2,
+        ulong uvScale, ulong alphaScale)
+    {
+        ulong u = (ulong)((long)e0 * a.U + (long)e1 * b.U + (long)e2 * c.U);
+        ulong v = (ulong)((long)e0 * a.V + (long)e1 * b.V + (long)e2 * c.V);
+        ulong du = unchecked((ulong)((long)dx0 * a.U + (long)dx1 * b.U + (long)dx2 * c.U));
+        ulong dv = unchecked((ulong)((long)dx0 * a.V + (long)dx1 * b.V + (long)dx2 * c.V));
+        ulong alpha = ((uint)e0 * a.A + (uint)e1 * b.A + (uint)e2 * c.A) * alphaScale;
+        ulong da = unchecked((ulong)(dx0 * a.A + dx1 * b.A + dx2 * c.A) * alphaScale);
+        int row = (int)GsLayout.Address(_fbBase[ctx], _fbWidth[ctx], 0, y);
+        var columns = GsLayout.FrameColumns;
+        int maxU = _texWidth[ctx] - 1, maxV = _texHeight[ctx] - 1;
+        for (; x <= end; x++, u = unchecked(u + du), v = unchecked(v + dv), alpha = unchecked(alpha + da))
+        {
+            int tx = Math.Min((int)(Math.BigMul(u, uvScale, out _) >> 4), maxU);
+            int ty = Math.Min((int)(Math.BigMul(v, uvScale, out _) >> 4), maxV);
+            int src = (int)GsLayout.Address(_texBase[ctx], _texBufWidth[ctx], tx, ty);
+            uint texAlpha = _indexedClut[_vram[src + 3]] >> 24;
+            uint factor = alphaScale == 0 ? c.A : (uint)(alpha >> 56);
+            int dst = (row + columns[x] * 4) & (VramSize - 1);
+            _vram[dst + 3] = (byte)Math.Min(255u, texAlpha * factor >> 7);
+        }
+    }
+
     private void DrawRows(int ctx, Vertex v0, Vertex v1, Vertex v2,
         int minX, int maxX, int minY, int maxY, long area, bool flip, bool alphaBlend)
     {
@@ -1430,6 +1458,12 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         ulong test = _testReg[ctx];
         bool earlyZ24 = (test & 0x7F00F) == 0x5300B && _zFormat[ctx] == 0x31 && _fbPsm[ctx] == 0;
         uint zBase = _zbufBase[ctx];
+        // Weighted 14-bit UVs are below 2^38, so the high half gives
+        // exact integer division for triangle areas up to 2^24.
+        ulong uvScale = textured && useUv && area is > 1 and <= (1 << 24) &&
+            _texPsm[ctx] == 0x1B && _texTcc[ctx] == 1 && _texTfx[ctx] == 0 &&
+            _fbPsm[ctx] == 0 && _fbMask[ctx] == 0xFFFFFF && test == 0x30000 && _zbufMask[ctx]
+            ? ulong.MaxValue / (ulong)area + 1 : 0;
         bool indexedZ16 = Vector128.IsHardwareAccelerated && indexed && !useUv && _testReg[ctx] == 0x5000D &&
             _zFormat[ctx] is 0x32 or 0x3A && _fbPsm[ctx] == 0 && _fbMask[ctx] == 0xFF000000 &&
             area <= (1 << 24) && BitConverter.IsLittleEndian;
@@ -1488,6 +1522,12 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
             e0 += first * dx0;
             e1 += first * dx1;
             e2 += first * dx2;
+            if (uvScale != 0)
+            {
+                DrawAlphaSpan(ctx, v0, v1, v2, minX + first, minX + last, y,
+                    e0, e1, e2, dx0, dx1, dx2, uvScale, reciprocal);
+                continue;
+            }
             if (indexedDepth || paletteDepth)
             {
                 DrawIndexedSpan(ctx, v0, v1, v2, minX + first, minX + last, y,
