@@ -1056,6 +1056,89 @@ public sealed class SoftwareGsRenderer : IGsRenderer
             (!depth || texEnd <= zb || tex >= zEnd);
     }
 
+    // Two adjacent PSMCT32 pixels occupy one aligned 64-bit word. With
+    // alpha <= 128 the weighted sum fits in each 16-bit lane without carries.
+    private void BlendSolidSpan(int ctx, uint start, int stride, int x, int end, int y, uint color)
+    {
+        uint mask = _fbMask[ctx];
+        if ((x & 1) != 0) CommitColor32(ctx, start, stride, x++, y, color, true, mask);
+        const ulong rb = 0x00FF00FF00FF00FF;
+        const ulong g = 0x0000FF000000FF00;
+        ulong keep = mask * 0x100000001ul;
+        ulong pair = color * 0x100000001ul;
+        ulong alpha = color >> 24, inv = 128 - alpha;
+        ulong sourceRB = (pair & rb) * alpha;
+        ulong sourceG = (pair & g) * alpha;
+        var pixels = MemoryMarshal.Cast<byte, ulong>(_vram);
+        for (; x < end; x += 2)
+        {
+            int pos = (int)(GsLayout.Address(start, stride, x, y) >> 3);
+            ulong dst = pixels[pos];
+            ulong mixed = (((sourceRB + (dst & rb) * inv) >> 7) & rb) |
+                          (((sourceG + (dst & g) * inv) >> 7) & g) |
+                          (pair & 0xFF000000FF000000);
+            pixels[pos] = (dst & keep) | (mixed & ~keep);
+        }
+        if (x == end) CommitColor32(ctx, start, stride, x, y, color, true, mask);
+    }
+
+    // Perspective-correct indexed MODULATE, opaque vertex alpha and Z16
+    // GEQUAL. Alpha failure is KEEP, so a failed depth test can reject the
+    // pixel before any texture read. Delay both writes until after sampling
+    // to preserve feedback when a texture shares VRAM with the destination.
+    private void DrawIndexedSpan(int ctx, in Vertex a, in Vertex b, in Vertex c,
+        int x, int end, int y, int e0, int e1, int e2, int dx0, int dx1, int dx2,
+        long area, ulong reciprocal, ulong depthScale)
+    {
+        int width = _fbWidth[ctx];
+        uint fb = _fbBase[ctx], zb = _zbufBase[ctx], format = _zFormat[ctx];
+        int tw = _texWidth[ctx], th = _texHeight[ctx], stride = _texBufWidth[ctx];
+        uint texBase = _texBase[ctx];
+        bool four = _texPsm[ctx] == 0x14;
+        bool swap = !four && _texCsm[ctx] == 0;
+        int palette = (int)_texCsa[ctx] * 16;
+        var pixels = MemoryMarshal.Cast<byte, uint>(_vram);
+        var depths = MemoryMarshal.Cast<byte, ushort>(_vram);
+
+        // Each numerator is affine in X. Scale the color gradients once,
+        // keeping all fractional bits until the final shift. Unsigned wrap
+        // represents negative increments and cancels in the covered span.
+        ulong z = (ulong)((long)e0 * a.Z + (long)e1 * b.Z + (long)e2 * c.Z);
+        ulong dz = unchecked((ulong)((long)dx0 * a.Z + (long)dx1 * b.Z + (long)dx2 * c.Z));
+        ulong red = ((uint)e0 * a.R + (uint)e1 * b.R + (uint)e2 * c.R) * reciprocal;
+        ulong green = ((uint)e0 * a.G + (uint)e1 * b.G + (uint)e2 * c.G) * reciprocal;
+        ulong blue = ((uint)e0 * a.B + (uint)e1 * b.B + (uint)e2 * c.B) * reciprocal;
+        ulong dr = unchecked((ulong)(dx0 * a.R + dx1 * b.R + dx2 * c.R) * reciprocal);
+        ulong dg = unchecked((ulong)(dx0 * a.G + dx1 * b.G + dx2 * c.G) * reciprocal);
+        ulong db = unchecked((ulong)(dx0 * a.B + dx1 * b.B + dx2 * c.B) * reciprocal);
+        var stq0 = Vector128.Create(a.S, a.T, a.Q, 0f);
+        var stq1 = Vector128.Create(b.S, b.T, b.Q, 0f);
+        var stq2 = Vector128.Create(c.S, c.T, c.Q, 0f);
+        for (; x <= end; x++, e0 += dx0, e1 += dx1, e2 += dx2,
+             red = unchecked(red + dr), green = unchecked(green + dg),
+             blue = unchecked(blue + db), z = unchecked(z + dz))
+        {
+            int zi = (int)(GsLayout.Address(zb, width, x, y, format) >> 1);
+            ushort depth = (ushort)(depthScale != 0 ? Math.BigMul(z, depthScale, out _) : z / (ulong)area);
+            if (depth < depths[zi]) continue;
+
+            var stq = stq0 * e0 + stq1 * e1 + stq2 * e2;
+            float q = stq.GetElement(2);
+            var uv = stq / (q == 0 ? area : q);
+            int u = Math.Clamp((int)(uv.GetElement(0) * tw), 0, tw - 1);
+            int v = Math.Clamp((int)(uv.GetElement(1) * th), 0, th - 1);
+            int idx = four ? ReadVramPixel4(texBase, stride, u, v) : ReadVramPixel8(texBase, stride, u, v);
+            if (swap) idx = (idx & ~0x18) | ((idx & 8) << 1) | ((idx & 16) >> 1);
+            uint tex = _clutCache[(idx + palette) & 255];
+            if (tex < 0x01000000) continue;
+
+            uint src = ApplyTextureFunction(ctx, tex, (byte)(red >> 56), (byte)(green >> 56), (byte)(blue >> 56), 128);
+            depths[zi] = depth;
+            int pos = (int)(GsLayout.Address(fb, width, x, y) >> 2);
+            pixels[pos] = (pixels[pos] & 0xFF000000) | (src & 0xFFFFFF);
+        }
+    }
+
     private void DrawRows(int ctx, Vertex v0, Vertex v1, Vertex v2,
         int minX, int maxX, int minY, int maxY, long area, bool flip)
     {
@@ -1076,10 +1159,6 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         uint color = PackRgba(v2.R, v2.G, v2.B, v2.A);
         bool flatColor = color == PackRgba(v0.R, v0.G, v0.B, v0.A) && color == PackRgba(v1.R, v1.G, v1.B, v1.A);
         bool flatDepth = v0.Z == v1.Z && v0.Z == v2.Z;
-        // For 8-bit components n <= 255 * area. Using ceil(2^56 / area)
-        // gives floor(n / area) exactly: 255 * area^2 < 2^56 for 12-bit
-        // vertex spans. The product including rounding fits in a ulong.
-        ulong reciprocal = flatColor ? 0 : ((1ul << 56) + (ulong)area - 1) / (ulong)area;
         // Edge functions are affine. Step across each row by addition.
         // Screen coordinates are 12-bit after subtracting XYOFFSET, so the
         // edge values fit in signed 32 bits. Products below still need 64.
@@ -1100,7 +1179,18 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         // half of the product is the exact quotient. Area one has no interior.
         ulong depthScale = !flatDepth && !ignoreDepth && area is > 1 and <= 65536
             ? ulong.MaxValue / (ulong)area + 1 : 0;
+        bool indexedDepth = Vector128.IsHardwareAccelerated && indexed && !useUv && !alphaBlend && _testReg[ctx] == 0x5000D &&
+            !_zbufMask[ctx] && _zFormat[ctx] is 0x32 or 0x3A && _fbPsm[ctx] == 0 &&
+            _fbMask[ctx] == 0xFF000000 && _texTcc[ctx] == 1 && _texTfx[ctx] == 0 &&
+            v0.A == 128 && v1.A == 128 && v2.A == 128 && area <= (1 << 24) && BitConverter.IsLittleEndian;
+        // For 8-bit components n <= 255 * area. Using ceil(2^56 / area)
+        // gives floor(n / area) exactly: 255 * area^2 < 2^56 for 12-bit
+        // vertex spans. The product including rounding fits in a ulong.
+        ulong reciprocal = flatColor && !indexedDepth ? 0 : ((1ul << 56) + (ulong)area - 1) / (ulong)area;
         if (flatColor && !textured && discardTransparent && v2.A == 0) return;
+        bool solidBlend = flatColor && !textured && alphaBlend && v2.A <= 128 &&
+            (byte)_alphaReg[ctx] == 0x44 && _fbPsm[ctx] == 0 && _testReg[ctx] == 0x3000D &&
+            _zbufMask[ctx] && BitConverter.IsLittleEndian;
         for (int y = minY; y <= maxY; y++, row0 += dy0, row1 += dy1)
         {
             int e0 = row0, e1 = row1, e2 = (int)area - e0 - e1;
@@ -1109,9 +1199,20 @@ public sealed class SoftwareGsRenderer : IGsRenderer
             ClipEdge(e1 - min1, dx1, ref first, ref last);
             ClipEdge(e2 - min2, dx2, ref first, ref last);
             if (first > last) continue;
+            if (solidBlend)
+            {
+                BlendSolidSpan(ctx, baseAddr, width, minX + first, minX + last, y, color);
+                continue;
+            }
             e0 += first * dx0;
             e1 += first * dx1;
             e2 += first * dx2;
+            if (indexedDepth)
+            {
+                DrawIndexedSpan(ctx, v0, v1, v2, minX + first, minX + last, y,
+                    e0, e1, e2, dx0, dx1, dx2, area, reciprocal, depthScale);
+                continue;
+            }
             for (int x = minX + first; x <= minX + last; x++, e0 += dx0, e1 += dx1, e2 += dx2)
             {
                 long w0 = e0, w1 = e1, w2 = e2;

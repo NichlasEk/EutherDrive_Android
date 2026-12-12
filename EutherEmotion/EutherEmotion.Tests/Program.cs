@@ -316,6 +316,73 @@ internal static unsafe class Program
         }
     }
 
+    private static void TestSolidBlendSpans()
+    {
+        using var fast = new Core.Video.SoftwareGsRenderer();
+        using var reference = new Core.Video.SoftwareGsRenderer();
+        foreach (var gs in new[] { fast, reference })
+        {
+            gs.Reset();
+            var rng = new Random(733);
+            rng.NextBytes(gs.Vram);
+            // Alpha > 0 and alpha != 0 are equivalent for unsigned alpha.
+            gs.WriteInternalRegister(0x47, gs == fast ? 0x3000Dul : 0x3000Ful);
+            gs.WriteInternalRegister(0, 0x43);
+            foreach (uint mask in new uint[] { 0, 0xFF000000, 0x5C125511 })
+            foreach (uint alpha in new uint[] { 0, 1, 21, 64, 127, 128, 129 })
+            {
+                gs.WriteInternalRegister(0x4C, ((ulong)mask << 32) | (2ul << 16) | 511);
+                gs.WriteInternalRegister(1, (uint)rng.Next(1 << 24) | (alpha << 24));
+                int left = rng.Next(32), right = rng.Next(64, 128);
+                gs.WriteInternalRegister(0x40, (uint)(left | (right << 16)) | (100ul << 48));
+                gs.WriteInternalRegister(5, 0);
+                gs.WriteInternalRegister(5, 128ul << 4);
+                gs.WriteInternalRegister(5, 96ul << 20);
+            }
+        }
+        Assert(fast.Vram.SequenceEqual(reference.Vram), "Packed pixel pairs, clipping, wrap and masks");
+    }
+
+    private static void TestIndexedSpans()
+    {
+        using var fast = new Core.Video.SoftwareGsRenderer(threaded: true);
+        using var reference = new Core.Video.SoftwareGsRenderer();
+        foreach (uint psm in new uint[] { 0x13, 0x14 })
+        foreach (uint zFormat in new uint[] { 2, 10 })
+        foreach (uint texture in new uint[] { 0x3000, 0, 0x2000 })
+        {
+            foreach (var gs in new[] { fast, reference })
+            {
+                gs.Reset();
+                var rng = new Random(264);
+                rng.NextBytes(gs.Vram);
+                gs.WriteInternalRegister(0x4C, (0xFF000000ul << 32) | (6ul << 16));
+                gs.WriteInternalRegister(0x4E, 256 | ((ulong)zFormat << 24));
+                gs.WriteInternalRegister(0x47, gs == fast ? 0x5000Dul : 0x5000Ful);
+                gs.WriteInternalRegister(6, texture | (2ul << 14) | ((ulong)psm << 20) |
+                    (7ul << 26) | (7ul << 30) | (1ul << 34) | (0x3800ul << 37) |
+                    (5ul << 56) | (1ul << 61));
+                gs.WriteInternalRegister(0, 0x1B);
+                void Vertex(int x, int y, float q, uint rgb)
+                {
+                    uint s = BitConverter.SingleToUInt32Bits(rng.NextSingle() * 2 - 0.5f);
+                    uint t = BitConverter.SingleToUInt32Bits(rng.NextSingle() * 2 - 0.5f);
+                    gs.WriteInternalRegister(2, s | ((ulong)t << 32));
+                    gs.WriteInternalRegister(1, rgb | 0x80000000u | ((ulong)BitConverter.SingleToUInt32Bits(q) << 32));
+                    gs.WriteInternalRegister(5, (uint)((x << 4) | (y << 20)) | ((ulong)rng.NextInt64(1L << 32) << 32));
+                }
+                for (int i = 0; i < 12; i++)
+                {
+                    int size = i == 0 ? 320 : rng.Next(24, 230);
+                    Vertex(0, 0, 1, 0xFFFFFF);
+                    Vertex(size, 0, -1, i == 0 ? 0xFFFFFFu : 0x1300AAu);
+                    Vertex(0, size, 1, i == 0 ? 0xFFFFFFu : 0xF38714u);
+                }
+            }
+            Assert(fast.Vram.SequenceEqual(reference.Vram), $"Indexed span PSM {psm:X}, Z {zFormat}, TEX {texture:X}");
+        }
+    }
+
     private static void TestGsBlend()
     {
         using var gs = new Core.Video.SoftwareGsRenderer();
@@ -732,6 +799,8 @@ internal static unsafe class Program
         Run("GS parallel bands, order and alias fallback", TestGsBands);
         Run("GS threaded command ordering, IRQ, reset and shutdown", TestGsQueue);
         Run("GS depth blocks and alias fallback", TestGsDepthBlocks);
+        Run("GS solid blend spans match scalar pixels", TestSolidBlendSpans);
+        Run("GS indexed spans match general rasterizer", TestIndexedSpans);
         Run("GS source alpha matches channel arithmetic", TestGsBlend);
         Run("GS aligned block fills match individual pixels", TestGsBlockFill);
         Run("GS exact Z32 interpolation around reciprocal cutoff", TestTriangleDepth);

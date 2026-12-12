@@ -512,3 +512,81 @@ emulerade bildrutor/s. I båda fullständiga slutproven matchade alla
 25 BGRA-bilder och ljudmätvärdena e1084edc. Referensen på 102,28 s
 totalt och 24,60 s på banan kördes med perf. Skillnader i profilering
 och samtidig CPU-belastning gör att tiderna bör ses som ungefärliga.
+
+## 2026-12-12 – Mjukvarurendering på första banan
+
+### Mätning av GS separat från resten av emulatorn
+
+Jag körde adaptersekvensen ovan med baslinjen `e93584b8`. I en lokal
+testkopia sparade jag VRAM efter bildruta 2 080 och anropen till
+WriteInternalRegister under följande 70 bildrutor. Testet spelade upp
+dem från samma VRAM med PRMODECONT=0 som vid inspelningen. Efter varje
+bildruta tömdes kön och alla 4 MiB VRAM lades till i ett löpande
+SHA-256-värde. Tidtagningen omfattar kommandon och köväntan. Inläsning
+av loggen, kontrollsummor, CPU-emulering och bildutläsning ingår inte.
+
+Spåret innehöll 372 052 primitiver. Startminnet och kommandona stannar
+lokalt. Jag kontrollerade slutminnet mot den ursprungliga körningen.
+Kontrollsumman över de 70 minnesbilderna var
+`DB1863A92D31887717E3971E6A97AFDCA268B130717668796E19011F1D943032`.
+
+### Ändringar
+
+- Vid perspektivkorrigerade PSMT8- och PSMT4-texturer med Z16 eller
+  Z16S kan ett underkänt djuptest hoppa över texturläsningen. Vägen
+  används bara för GEQUAL, alfavillkoret större än noll med KEEP,
+  modulering med hörnalfa 128 och maskerad alfa i PSMCT32. Alla
+  skrivningar sker efter texturläsningen så att överlappande ytor
+  fortfarande läses i samma ordning.
+- Färg och djup stegas med heltal längs bildraden. S, T och Q
+  interpoleras tillsammans med Vector128. Andra ritlägen använder
+  den allmänna pixelberäkningen.
+- Enfärgade trianglar med vanlig källalfa kan blanda två pixlar i
+  ett 64-bitarsord. Enstaka pixlar vid kanterna går genom den vanliga
+  vägen. Det här ritläget täckte 20 070 400 pixlar i inspelningen,
+  motsvarande hela bilden en gång per bildruta.
+
+### Kontroller
+
+Två nya tester jämför hela VRAM mot den allmänna pixelberäkningen.
+De använder de likvärdiga alfavillkoren större än noll respektive
+skilt från noll. Fallen omfattar bland annat färgmasker, udda gränser,
+VRAM som slår runt, varierande djup, Q som passerar noll och texturer
+som delar minne med färg eller djup.
+
+### Resultat
+
+Varje variant kördes fyra gånger i en egen process. Första omgången
+värmde upp .NET. Tabellen visar medianen av följande tre omgångar
+för de 70 bildrutorna. Alla 16 omgångar gav samma kontrollsumma och
+samma slutminne som inspelningen.
+
+| Ritläge | e93584b8 | Ny version | Kortare tid |
+|---|---:|---:|---:|
+| Synkront | 2 572 ms | 1 659 ms | 35 % |
+| Separat GS-tråd | 2 772 ms | 1 871 ms | 33 % |
+
+Den separata GS-tråden har en kostnad för kö och synkronisering i
+återspelningen. Under spel kan emuleringen av processorerna fortsätta
+medan tråden ritar. GS-provet mäter bara renderingen, så procentsatserna
+gäller inte hela emulatorn.
+
+En ren export av EutherEmotion byggde utan varningar eller fel.
+Alla 54 tester passerade med normala inställningar och med
+`DOTNET_PROCESSOR_COUNT=2 DOTNET_EnableHWIntrinsic=0`. UI-bygget hade
+504 varningar och 0 fel. Adapterprovet körde samma kärnbibliotek som UI.
+
+Det förlängda bantestet med JIT, trådad GS och fast klocka tog
+106,09 s till 16 miljarder instruktioner. Alla tio bilder matchade
+e93584b8 bytevis. Slutvärdena var 2 350 283 XGKICK, 9 734 825
+GS-primitiver och Halted=0. Adapterprovet tog 87,41 s till bildruta
+2 500 och 21,51 s för de sista 500 bildrutorna. De här mätningarna
+och GS-provet överlappade delvis.
+
+En separat körning av adaptern utan de andra proven tog 86,41 s
+totalt och 20,18 s för bildruta 2 001–2 500, cirka 24,8 emulerade
+bildrutor/s. Motsvarande tider i e93584b8 var 91,02 och 22,99 s.
+I båda slutproven matchade samtliga 25 BGRA-bilder, ljudmätvärden och
+XGKICK-räknare den tidigare versionen. Tiderna är ungefärliga och
+avser adaptern på Linux x64 utan öppet UI-fönster. Presentation och
+ljudkvalitet på en fysisk Android-enhet har inte kontrollerats.
