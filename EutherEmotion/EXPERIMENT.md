@@ -1539,3 +1539,71 @@ AVX och AVX2, två processorer utan hårdvaruintrinsics samt dold
 OpenCL-drivrutin. PS2-lösningen byggde utan varningar eller fel.
 UI byggde med 504 varningar och noll fel. Kärnans SHA-256 i UI
 matchade slutprovet. Android och öppet fönster ingick inte.
+
+## 2026-12-12 – Texturadresser och palettordning för trianglar
+
+I grafikspåret från Gradius V, bildruta 3 701–3 770, stod
+`DrawIndexedSpan` för 4 250 av 6 891 profileringsprov som kunde kopplas
+till .NET-kod med perf. Med OpenCL påslaget låg fortfarande många
+djupskrivande PSMT8-trianglar på CPU.
+
+Mjukvaru-GS förbereder nu färgerna i texturindexordning för PSMT4
+och PSMT8 före uppdelningen i parallella bildrader. Tabellen med
+256 färger förnyas vid CLUT-laddning, reset eller byte av offset,
+indexbredd eller permutation. Själva texturdatan läses fortfarande
+från VRAM i pixelordning efter djuptestet.
+
+För rader med minst åtta pixlar och hårdvarustöd för Vector256
+beräknas både textursidan och positionen inom sidan för åtta pixlar
+åt gången. Sidnumret lagras ovanför de 14 bitarna för positionen.
+Den skalära vägen använder samma tabeller för pixelordningen på sidan.
+
+### Återspelning av 70 bildrutor
+
+Kontrollen var `b819e75c`. Seriell körning på logisk CPU 10 med
+`perf stat` räknade instruktioner för två varv inklusive hashning.
+Tiden är andra varvet utan hashning. En separat specialiserad
+PSMT8-loop gav liten tidsvinst och togs bort.
+
+| Variant | Instruktioner, miljarder | Tid |
+| --- | ---: | ---: |
+| Kontroll | 60,69 | 2 613 ms |
+| Separat PSMT8-loop | 59,28 | 2 584 ms |
+| Vektoriserade adresser från 16 pixlar | 59,13 | 2 524 ms |
+| Även förberedd palett | 58,42 | 2 309 ms |
+| Slutbygge med gemensam texturläsning och gräns vid 8 pixlar | 58,55 | 2 265 ms |
+
+Med trådad GS och OpenCL i ordningen A, B, B, A tog andra varvet
+1 995, 1 829, 1 875 och 1 836 ms. Medeltiden sjönk 3,3 procent.
+Spridningen mellan kontrollerna var större än medelskillnaden.
+Alla dessa mätvärden avser samma 3 203 097 registerskrivningar
+och samma sammanlagda hash av VRAM vid bildgränserna samt identiskt
+slutminne.
+
+### Gradius V, OpenCL utan fönster
+
+Slutbygget kördes först, sedan en ny kontroll med samma knappsekvens.
+
+| Version | 3 800 bildrutor | 2 001–2 500 | 3 401–3 700 |
+| --- | ---: | ---: | ---: |
+| Slutbygge | 80,65 s | 45,9 bilder/s | 31,1 bilder/s |
+| Kontroll | 79,94 s | 47,9 bilder/s | 30,9 bilder/s |
+
+Båda körningarna matchade samtliga 38 sparade BGRA-bilder och alla
+38 ljudhashar från förra slutprovet. Båda körde 1 316 GPU-grupper
+och 962 144 169 VU1-par utan träff på steggränsen. Tiden för GS Flush
+i det tunga avsnittet var 526 respektive 533 ms. Resultatet visar en
+lokal förbättring i det seriella grafikprovet. Hela spelprovet tog
+0,71 s längre med ändringen, så någon generell FPS-vinst är inte visad.
+
+72 av 72 tester passerade med standardval, krav på GPU, avstängda
+AVX och AVX2, två processorer utan hårdvaruintrinsics samt dold
+OpenCL-drivrutin. Nya fall täcker radlängder 7–9, palettbyte, offset,
+omslag och omladdning med oförändrade inställningar.
+
+PS2-lösningen byggde utan varningar eller fel. UI byggde med 504
+varningar och noll fel. UI och tester använde samma kärnfil. Det
+fristående spelprovet hade annan filhash än lösningsbygget med
+`N64LiveGpu=true`. SHA-256 över samtliga 812 metodkroppar i IL
+matchade. Även UI-kärnan körde grafikspåret med identisk VRAM-hash
+och identiskt slutminne. Android och öppet fönster ingick inte.

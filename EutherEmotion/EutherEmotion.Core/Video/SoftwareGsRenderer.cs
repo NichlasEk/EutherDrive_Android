@@ -58,6 +58,8 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
     private readonly uint[] _texCsm = new uint[2];
     private readonly uint[] _texCsa = new uint[2];
     private readonly uint[] _clutCache = new uint[256];
+    private readonly uint[] _indexedClut = new uint[256];
+    private int _indexedClutKey = -1;
     private readonly ulong[] _alphaReg = [0x44, 0x44];
     private readonly ulong[] _testReg = new ulong[2];
     private readonly uint[] _zbufBase = new uint[2];
@@ -155,6 +157,7 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         _zbufBase[0] = _zbufBase[1] = 0;
         _zbufMask[0] = _zbufMask[1] = true; // Disabled until ZBUF is configured
         Array.Clear(_clutCache);
+        _indexedClutKey = -1;
         _xyOffX[0] = _xyOffX[1] = 0;
         _xyOffY[0] = _xyOffY[1] = 0;
         _scax0[0] = _scax0[1] = 0;
@@ -491,6 +494,7 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
 
     private void LoadClut(int ctx)
     {
+        _indexedClutKey = -1;
         uint cbp = _texCbp[ctx];
         uint cpsm = _texCpsm[ctx];
         uint csa = _texCsa[ctx];
@@ -971,6 +975,23 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
             last = Math.Min(last, edge / -step);
     }
 
+    // Resolve the CLUT permutation once per palette or context change.
+    // Called on the GS thread before any bands start reading the table.
+    private void PrepareIndexedClut(int ctx)
+    {
+        bool four = _texPsm[ctx] == 0x14;
+        bool swap = !four && _texCsm[ctx] == 0;
+        int offset = (int)(_texCsa[ctx] * 16) & 255;
+        int key = offset | (four ? 1 : swap ? 2 : 0);
+        if (_indexedClutKey == key) return;
+        _indexedClutKey = key;
+        for (int i = 0; i < (four ? 16 : 256); i++)
+        {
+            int index = swap ? (i & ~0x18) | ((i & 8) << 1) | ((i & 16) >> 1) : i;
+            _indexedClut[i] = _clutCache[(offset + index) & 255];
+        }
+    }
+
     private void DrawTriangle(int ctx, Vertex v0, Vertex v1, Vertex v2)
     {
         int minX = Math.Max(Math.Min(v0.X, Math.Min(v1.X, v2.X)), _scax0[ctx]);
@@ -986,6 +1007,7 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         if (flip) area = -area;
 
         bool blend = (EffectivePrim & 0x40) != 0;
+        if (_texPsm[ctx] is 0x13 or 0x14) PrepareIndexedClut(ctx);
         if (_triangles == null)
         {
             DrawRows(ctx, v0, v1, v2, minX, maxX, minY, maxY, area, flip, blend);
@@ -1146,13 +1168,14 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
     // Project eight consecutive pixels in parallel. Keep the same order of
     // products, sums and division as the single-pixel STQ calculation.
     private static void ProjectRow(in Vertex a, in Vertex b, in Vertex c, int e0, int e1, int e2,
-        int dx0, int dx1, int dx2, float area, int tw, int th, Span<int> coords)
+        int dx0, int dx1, int dx2, float area, int tw, int th, int stride, bool four, Span<int> addresses)
     {
+        int heightBits = four ? 7 : 6;
         var lanes = Vector256.Create(0, 1, 2, 3, 4, 5, 6, 7);
         var w0 = Vector256.Create(e0) + lanes * dx0;
         var w1 = Vector256.Create(e1) + lanes * dx1;
         var w2 = Vector256.Create(e2) + lanes * dx2;
-        for (int i = 0; i < coords.Length; i += 8)
+        for (int i = 0; i < addresses.Length; i += 8)
         {
             var f0 = Vector256.ConvertToSingle(w0);
             var f1 = Vector256.ConvertToSingle(w1);
@@ -1165,8 +1188,10 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
             var v = Vector256.ConvertToInt32(t / q * th);
             u = Vector256.Min(Vector256.Max(u, Vector256<int>.Zero), Vector256.Create(tw - 1));
             v = Vector256.Min(Vector256.Max(v, Vector256<int>.Zero), Vector256.Create(th - 1));
-            // Texture dimensions are capped at 1024, so both fit in one word.
-            (u | (v << 16)).CopyTo(coords[i..]);
+            // Keep the page in the high bits and the in-page index below it.
+            var page = (v >>> heightBits) * (stride >> 7) + (u >>> 7);
+            var offset = ((v & Vector256.Create((1 << heightBits) - 1)) << 7) | (u & Vector256.Create(127));
+            ((page << 14) | offset).CopyTo(addresses[i..]);
             w0 += Vector256.Create(dx0 * 8);
             w1 += Vector256.Create(dx1 * 8);
             w2 += Vector256.Create(dx2 * 8);
@@ -1186,8 +1211,6 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         int tw = _texWidth[ctx], th = _texHeight[ctx], stride = _texBufWidth[ctx];
         uint texBase = _texBase[ctx];
         bool four = _texPsm[ctx] == 0x14;
-        bool swap = !four && _texCsm[ctx] == 0;
-        int palette = (int)_texCsa[ctx] * 16;
         var pixels = MemoryMarshal.Cast<byte, uint>(_vram);
         var depths = MemoryMarshal.Cast<byte, ushort>(_vram);
 
@@ -1212,10 +1235,10 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         int start = x, length = end - x + 1;
         // SCISSOR limits the scratch space to 8 KiB. Round up for the final
         // vector, but sample only covered pixels in the original VRAM order.
-        int padded = Vector256.IsHardwareAccelerated && length >= 16 ? (length + 7) & ~7 : 0;
+        int padded = Vector256.IsHardwareAccelerated && length >= 8 ? (length + 7) & ~7 : 0;
         Span<int> projected = stackalloc int[padded];
         if (!projected.IsEmpty)
-            ProjectRow(a, b, c, e0, e1, e2, dx0, dx1, dx2, area, tw, th, projected);
+            ProjectRow(a, b, c, e0, e1, e2, dx0, dx1, dx2, area, tw, th, stride, four, projected);
         var dimensions = Vector128.Create((float)tw, th, 0f, 0f);
         var maximum = Vector128.Create(tw - 1, th - 1, 0, 0);
         bool flatDepth = a.Z == b.Z && b.Z == c.Z;
@@ -1230,13 +1253,9 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
             ushort depth = flatDepth ? (ushort)c.Z : (ushort)(depthScale != 0 ? Math.BigMul(z, depthScale, out _) : z / (ulong)area);
             if (depth < depths[zi]) continue;
 
-            int u, v;
+            int address;
             if (!projected.IsEmpty)
-            {
-                int uv = projected[x - start];
-                u = uv & 0xFFFF;
-                v = uv >>> 16;
-            }
+                address = GsLayout.ProjectedIndex(projected[x - start], four);
             else
             {
                 var stq = stq0 * e0 + stq1 * e1 + stq2 * e2;
@@ -1244,10 +1263,11 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
                 var uv = stq / (q == 0 ? area : q);
                 var coord = Vector128.ConvertToInt32(uv * dimensions);
                 coord = Vector128.Min(Vector128.Max(coord, Vector128<int>.Zero), maximum);
-                u = coord.GetElement(0);
-                v = coord.GetElement(1);
+                int u = coord.GetElement(0), v = coord.GetElement(1);
+                address = GsLayout.Indexed(stride, u, v, four);
             }
-            int idx = four ? ReadVramPixel4(texBase, stride, u, v) : ReadVramPixel8(texBase, stride, u, v);
+            byte value = _vram[(texBase + (uint)(address >> 1)) & (VramSize - 1u)];
+            int idx = four ? (value >> ((address & 1) * 4)) & 15 : value;
             if (!shaded.IsEmpty)
             {
                 uint contribution = shaded[idx];
@@ -1258,8 +1278,7 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
                     : (dst & 0xFF000000) | (contribution & 0xFFFFFF);
                 continue;
             }
-            if (swap) idx = (idx & ~0x18) | ((idx & 8) << 1) | ((idx & 16) >> 1);
-            uint tex = _clutCache[(idx + palette) & 255];
+            uint tex = _indexedClut[idx];
             if (tex < 0x01000000) continue;
 
             uint src = Modulate(tex, (byte)(red >> 56), (byte)(green >> 56), (byte)(blue >> 56), 128);
@@ -1297,12 +1316,9 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
 
     private void ShadePalette(int ctx, Vertex v2, Span<uint> palette, bool additive)
     {
-        int paletteBase = (int)(_texCsa[ctx] * 16);
         for (int i = 0; i < palette.Length; i++)
         {
-            int index = palette.Length == 256 && _texCsm[ctx] == 0
-                ? (i & ~0x18) | ((i & 8) << 1) | ((i & 16) >> 1) : i;
-            uint src = ApplyTextureFunction(ctx, _clutCache[(paletteBase + index) & 255], v2.R, v2.G, v2.B, v2.A);
+            uint src = ApplyTextureFunction(ctx, _indexedClut[i], v2.R, v2.G, v2.B, v2.A);
             // ALPHA=0x48 adds a nonnegative source term to the destination.
             // Saturating the term first is exact, even for alpha > 128.
             palette[i] = additive ? BlendGeneral(ctx, 0, src) : src;
@@ -1335,8 +1351,6 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         int row1 = sign * (int)Edge(v2.X, v2.Y, v0.X, v0.Y, minX, minY);
         bool indexed = textured && _texPsm[ctx] is 0x13 or 0x14;
         bool fourBit = _texPsm[ctx] == 0x14;
-        int paletteBase = (int)(_texCsa[ctx] * 16);
-        bool swap = !fourBit && _texCsm[ctx] == 0;
         bool discardTransparent = (_testReg[ctx] & 0x3FFF) == 0xD;
         bool ignoreDepth = (_testReg[ctx] & 0x10000) == 0 ||
             ((_testReg[ctx] & 0x70000) == 0x30000 && _zbufMask[ctx]);
@@ -1460,8 +1474,7 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
                         v = Math.Clamp(v, 0, _texHeight[ctx] - 1);
                         int idx = fourBit ? ReadVramPixel4(_texBase[ctx], _texBufWidth[ctx], u, v)
                                           : ReadVramPixel8(_texBase[ctx], _texBufWidth[ctx], u, v);
-                        if (swap) idx = (idx & ~0x18) | ((idx & 8) << 1) | ((idx & 16) >> 1);
-                        tex = _clutCache[(idx + paletteBase) & 255];
+                        tex = _indexedClut[idx];
                     }
                     else tex = SampleTexture32(ctx, u, v);
                     srcRgba = ApplyTextureFunction(ctx, tex, r, g, b, a);

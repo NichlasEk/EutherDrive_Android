@@ -617,6 +617,53 @@ internal static unsafe class Program
         }
     }
 
+    private static void TestTriangleClutChanges()
+    {
+        foreach (bool threaded in new[] { false, true })
+        {
+            using var gs = new Core.Video.SoftwareGsRenderer(threaded: threaded);
+            gs.Reset();
+            gs.WriteInternalRegister(0x4C, 1ul << 16);
+            gs.Vram[0x120000] = 8; // texel (0,0) in both formats
+            void Upload(uint bias)
+            {
+                gs.WriteInternalRegister(0x50, (0x1000ul << 32) | (1ul << 48));
+                gs.WriteInternalRegister(0x51, 0);
+                gs.WriteInternalRegister(0x52, 16ul | (16ul << 32));
+                gs.WriteInternalRegister(0x53, 0);
+                for (uint i = 0; i < 256; i += 2)
+                {
+                    uint even = 0x80000000 | ((i + bias) & 255);
+                    gs.WriteInternalRegister(0x54, even | ((ulong)(even + 1) << 32));
+                }
+            }
+
+            void Draw(ulong format, ulong csm, ulong csa, ulong load, byte expected)
+            {
+                gs.WriteInternalRegister(6, 0x1200 | (1ul << 14) | (format << 20) |
+                    (1ul << 34) | (1ul << 35) | (0x1000ul << 37) |
+                    (csm << 55) | (csa << 56) | (load << 61));
+                gs.WriteInternalRegister(0, 0x11B); // textured triangle, fixed UV
+                gs.WriteInternalRegister(3, 0);
+                gs.WriteInternalRegister(5, 0);
+                gs.WriteInternalRegister(5, 16ul << 4);
+                gs.WriteInternalRegister(5, 16ul << 20);
+                AssertEq(gs.Vram[12], expected, $"CLUT at (1,1), format {format:X}, CSM {csm}, CSA {csa}");
+            }
+
+            Upload(0);
+            Draw(0x13, 0, 0, 1, 16); // CSM1 swaps bits 3 and 4
+            Draw(0x13, 1, 0, 0, 8);
+            Draw(0x13, 1, 1, 0, 24);
+            Draw(0x13, 0, 15, 0, 0); // wrap at entry 256
+            Draw(0x14, 0, 0, 0, 8);
+            Draw(0x13, 0, 0, 0, 16);
+            Upload(32);
+            Draw(0x13, 0, 0, 0, 16); // texture upload leaves the CLUT snapshot intact
+            Draw(0x13, 0, 0, 1, 48); // same key, new CLUT contents
+        }
+    }
+
     private static void TestIndexedProjection()
     {
         // Keep both renderers synchronous to exercise CPU projection even
@@ -624,7 +671,7 @@ internal static unsafe class Program
         using var fast = new Core.Video.SoftwareGsRenderer();
         using var reference = new Core.Video.SoftwareGsRenderer();
         foreach (ulong psm in new ulong[] { 0x13, 0x14 })
-        foreach (int length in new[] { 15, 16, 17, 127, 257, 2048 })
+        foreach (int length in new[] { 7, 8, 9, 15, 16, 17, 127, 257, 2048 })
         {
             foreach (var gs in new[] { fast, reference })
             {
@@ -1445,6 +1492,7 @@ internal static unsafe class Program
         Run("GS GPU surface reuse and direct VRAM writes", TestGpuSurfaceReuse);
         Run("GS read-only depth and additive indexed shading", TestPaletteDepth);
         Run("GS indexed rows cross VRAM boundary", TestIndexedRowWrap);
+        Run("GS triangle CLUT reload, offset and layout changes", TestTriangleClutChanges);
         Run("GS projected rows across indexed texture pages", TestIndexedProjection);
         Run("GS indexed spans match general rasterizer", TestIndexedSpans);
         Run("GS source alpha matches channel arithmetic", TestGsBlend);

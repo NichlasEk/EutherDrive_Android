@@ -81,6 +81,13 @@ internal static class GsLayout
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static int ProjectedIndex(int packed, bool fourBit)
+    {
+        var map = fourBit ? Index4 : Index8;
+        return (packed & ~16383) + map[packed & 16383];
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public static int Indexed(int stride, int x, int y, bool fourBit)
     {
         var map = fourBit ? Index4 : Index8;

@@ -2,7 +2,7 @@
 
 **Senast uppdaterad:** 2026-12-12<br>
 **Branch:** `main`  
-**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **71/71** enhetstester gröna.
+**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **72/72** enhetstester gröna.
 
 ---
 
@@ -13,7 +13,7 @@
 - **Prestanda i Gradius V** med adaptiv JIT och trådad mjukvaru-GS på Linux x64 nådde 34,7 emulerade bildrutor/s i början av banan och 18,1 i det tyngre avsnittet vid bildruta 3 401–3 700. Adapterprovet utan öppet fönster tog 113,74 s för 3 800 bildrutor. Se [mätningarna](EXPERIMENT.md).
 - **VU1-JIT** kompilerar nu även korta loopar och instruktionsparet efter ett hopp. I Gradius V kördes 99,3 procent av paren kompilerat. Med OpenCL utan fönster tog 3 800 bildrutor 91,95 s. Början av banan nådde 45,2 bilder/s och det tyngre avsnittet 30,0 bilder/s i detta prov. Se [mätningarna](EXPERIMENT.md) för variationen mellan körningar.
 - **Valbar OpenCL-rendering på Linux** med `EUTHEREMOTION_GPU=1` återanvänder oförändrade ytor. Uppladdning av ytdata minskade 54 procent i det tunga grafikspåret. CPU är standard för GS.
-- **Indexerade trianglar med Z16 och Z16S** använder förberäknade kolumnadresser på CPU. På datorer med Vector256 beräknar mjukvaru-GS åtta texturkoordinatpar samtidigt för rader från 16 pixlar.
+- **Indexerade trianglar med Z16 och Z16S** använder förberäknade kolumnadresser på CPU. Mjukvaru-GS förbereder palettordningen när paletten eller dess inställningar ändras. Med Vector256 beräknas textursida och position för åtta pixlar samtidigt på rader med minst åtta pixlar.
 - **EE-JIT** återgår till kompilerade block efter tolkade hopp och prioriterar återkommande loopar.
 - **Trådad grafikkö** skickar paket om 512 kommandon och rymmer 32 768 skrivningar. Med OpenCL på RTX 4090 utan fönster tog 3 800 bildrutor i Gradius V 95,90 och 100,35 s i två slutprov. Bakgrundslasten varierade kraftigt. Se [mätningarna](EXPERIMENT.md).
 - **EutherDrive-integration:** `Ps2Adapter` är kopplad i `EutherDrive.Core` och `EutherDrive.UI` med stöd för `.elf`, `.iso` (med automatisk BIOS-detektering) och 4 MB PS2 BIOS `.bin`.
