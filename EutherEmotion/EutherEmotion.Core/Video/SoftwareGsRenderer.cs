@@ -647,12 +647,29 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
             }
         }
 
+        bool fixedOne = (byte)(_alphaReg[ctx] >> 32) == 128;
+        if (!textured && alphaBlend && format <= 1 && _zbufMask[ctx] &&
+            (test & ~0xC000ul) == 0x30000 && ((x0 | y0 | x1 | y1) & 7) == 0 &&
+            ((blend == 0xA4 && fixedOne) || (blend == 0x42 && v1.A == 128)) && Sse2.IsSupported)
+        {
+            SubtractBlocks(ctx, x0, y0, x1, y1, rgba, blend == 0xA4);
+            return;
+        }
+
         int spanX = x1 - x0;
         int spanY = y1 - y0;
 
+        if (textured && format == 2 && _texPsm[ctx] == 2 && _texTfx[ctx] == 1 &&
+            _texTcc[ctx] == 1 && _zbufMask[ctx] && test == 0x30000 &&
+            (replace || (blend == 0xA4 && fixedOne)) && BitConverter.IsLittleEndian)
+        {
+            DrawDecal16(ctx, v0, v1, x0, y0, spanX, spanY, !replace);
+            return;
+        }
+
         // Neutral modulation and FB_ONLY on an always-failing alpha test
         // reduce to a masked RGB copy. Preserve raster order for self-copies.
-        if (textured && replace && format == 1 && _texPsm[ctx] <= 1 &&
+        if (textured && replace && format == 1 && _texPsm[ctx] <= 1 && _texTfx[ctx] <= 1 &&
             rgba == 0x80808080 && _zbufMask[ctx] && test is 0x31001 or 0x30000 &&
             BitConverter.IsLittleEndian)
         {
@@ -674,6 +691,69 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
                 }
 
                 CommitPixel(ctx, baseAddr, width, x, y, v1.Z, srcRgba, alphaBlend);
+            }
+        }
+    }
+
+    // With unit scale, ALPHA 0xA4 gives source - destination and 0x42
+    // gives destination - source. Only RGB participates in subtraction.
+    private void SubtractBlocks(int ctx, int x0, int y0, int x1, int y1, uint color, bool sourceFirst)
+    {
+        bool rgb24 = _fbPsm[ctx] == 1;
+        ulong test = _testReg[ctx];
+        bool date = !rgb24 && (test & 0x4000) != 0;
+        var match = Vector128.Create((test & 0x8000) != 0 ? -1 : 0);
+        var keep = Vector128.Create(_fbMask[ctx] | (rgb24 ? 0xFF000000u : 0));
+        var src = Vector128.Create(color).AsByte();
+        var alpha = Vector128.Create(color & 0xFF000000u);
+        for (int y = y0; y < y1; y += 8)
+        for (int x = x0; x < x1; x += 8)
+        {
+            int offset = (int)GsLayout.Address(_fbBase[ctx], _fbWidth[ctx], x, y);
+            foreach (ref var dst in MemoryMarshal.Cast<byte, Vector128<uint>>(_vram.AsSpan(offset, 256)))
+            {
+                var rgb = sourceFirst ? Sse2.SubtractSaturate(src, dst.AsByte())
+                                      : Sse2.SubtractSaturate(dst.AsByte(), src);
+                var result = (rgb.AsUInt32() & Vector128.Create(0xFFFFFFu)) | alpha;
+                var mask = keep;
+                if (date) mask |= ((dst.AsInt32() >> 31) ^ match).AsUInt32();
+                dst = (mask & dst) | (~mask & result);
+            }
+        }
+    }
+
+    // DECAL with TCC reads native RGB5551. Keep reads in raster order because
+    // the source and target can be different halves of the same swizzled block.
+    private void DrawDecal16(int ctx, Vertex a, Vertex b, int x0, int y0, int width, int height, bool subtract)
+    {
+        uint mask = Pack5551(_fbMask[ctx]);
+        Span<int> source = stackalloc int[width];
+        var columns = GsLayout.DepthColumns(2);
+        for (int x = 0; x < width; x++)
+        {
+            int u = (a.U + (b.U - a.U) * x / width) >> 4;
+            source[x] = columns[Math.Clamp(u, 0, _texWidth[ctx] - 1)];
+        }
+        var pixels = MemoryMarshal.Cast<byte, ushort>(_vram);
+        const int wrap = VramSize / 2 - 1;
+        for (int y = 0; y < height; y++)
+        {
+            int v = (a.V + (b.V - a.V) * y / height) >> 4;
+            v = Math.Clamp(v, 0, _texHeight[ctx] - 1);
+            int src = (int)GsLayout.Address(_texBase[ctx], _texBufWidth[ctx], 0, v, 2) >> 1;
+            int dst = (int)GsLayout.Address(_fbBase[ctx], _fbWidth[ctx], 0, y0 + y, 2) >> 1;
+            for (int x = 0; x < width; x++)
+            {
+                int texel = pixels[(src + source[x]) & wrap];
+                ref ushort target = ref pixels[(dst + columns[x0 + x]) & wrap];
+                if (subtract)
+                {
+                    int r = Math.Max(0, (texel & 31) - (target & 31));
+                    int g = Math.Max(0, (texel & 0x3E0) - (target & 0x3E0));
+                    int b5 = Math.Max(0, (texel & 0x7C00) - (target & 0x7C00));
+                    texel = (texel & 0x8000) | r | g | b5;
+                }
+                target = (ushort)((target & mask) | ((uint)texel & ~mask));
             }
         }
     }
@@ -871,6 +951,9 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
     private void CommitPixelGeneral(int ctx, uint baseAddr, int width, int x, int y, uint z,
         uint srcRgba, bool alphaBlend, ulong test)
     {
+        // Test the stored alpha bit before either color or Z is written.
+        if (!PassesDestinationAlpha(ctx, x, y, test)) return;
+
         bool writeFb = true;
         bool writeZb = (test & (1ul << 16)) != 0 && !_zbufMask[ctx];
         uint zFormat = _zFormat[ctx];
@@ -1635,11 +1718,20 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         (long)(cx - ax) * (by - ay) - (long)(cy - ay) * (bx - ax);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private bool PassesDestinationAlpha(int ctx, int x, int y, ulong test)
+    {
+        if ((test & 0x4000) == 0 || _fbPsm[ctx] == 1) return true;
+        uint dst = ReadFrame(ctx, _fbBase[ctx], _fbWidth[ctx], x, y);
+        return (dst >> 31) == ((test >> 15) & 1);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void PlotPixel(int ctx, int x, int y, byte r, byte g, byte b, byte a)
     {
         if (x < _scax0[ctx] || x > _scax1[ctx] || y < _scay0[ctx] || y > _scay1[ctx])
             return;
-        WriteFramePixel32(ctx, _fbBase[ctx], _fbWidth[ctx], x, y, PackRgba(r, g, b, a));
+        if (PassesDestinationAlpha(ctx, x, y, _testReg[ctx]))
+            WriteFramePixel32(ctx, _fbBase[ctx], _fbWidth[ctx], x, y, PackRgba(r, g, b, a));
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

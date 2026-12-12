@@ -2077,3 +2077,45 @@ Vid 4080 skiljer sig den fullständiga bilden bytevis från den isolerade
 figurerna. Stickprov var 20:e bildruta från 4000 till 4200 tog ungefär
 200–250 ms per RunFrame. Med neutral spak och rastrering från 4060
 sågs en annan pose vid 4080. Fri rörelse och träffar är ännu obekräftade.
+
+## 2026-12-12 – Destinationsalfa och bildeffekter i God of War II
+
+Baslinje e409a6b6. Profilering av två sparade GS-sekvenser från första
+striden pekade på rektanglar med subtraktiv blandning och kopiering i
+RGB5551. En av effekterna använde TEST 0x3C000. När GS ignorerade
+testet av destinationsalfa mörknade även delar av bakgrunden som
+skulle ha lämnats orörda.
+
+Renderaren jämför nu alfans högsta bit med DATM före färg- och
+djupskrivning. PSMCT24 passerar oavsett bitvärde enligt
+[PS2tek om destination alpha test](https://israpps.github.io/ps2tek/).
+RGB-kopior går genom texturfunktionen när HIGHLIGHT eller HIGHLIGHT2
+är aktivt. För subtraktion med skalfaktor ett bearbetar SSE2 fyra
+bildpunkter åt gången i hela 8×8-block. DECAL kan arbeta direkt med
+RGB5551. Läsordningen behålls när ytorna överlappar.
+
+Lokalt återspelades 425487 respektive 476750 registerskrivningar
+från 4079–4080 och 4199–4200. Varje repetition återställde startminnet
+och mätte från första skrivning till Flush. Median för de sista sju av
+fjorton repetitioner, i millisekunder per sekvens.
+
+| Sekvens | e409a6b6 | Med destinationsalfa | Med alla ändringar |
+| --- | ---: | ---: | ---: |
+| 4079–4080 | 227 | 206 | 99 |
+| 4199–4200 | 208 | 235 | 95 |
+
+Samtliga 4 MiB VRAM efter respektive sekvens matchade den långsamma
+versionen med destinationsalfa byte för byte. Tiderna påverkas av
+samtidig belastning. Återspelningen omfattar bara GS.
+
+Hela emulatorn kördes från spelstart till 4200 med samma skriptade
+inmatning och GPU aktiverad, utan UI. Tiden mellan de sparade
+bildbuffertarna vid 3960 och 4200 var 50,63 s i den tidigare körningen
+och 25,73 s i slutversionen. Det motsvarar 4,74 respektive 9,33
+RunFrame-anrop per sekund. En mellanversion gav 8,79 och matchade
+slutversionens bildbuffertar vid 4080 och 4200 byte för byte. Murarna
+och porten syns nu. Stora delar av bakgrunden är fortfarande mörka.
+
+94 tester passerade med obligatorisk GPU och med CPU utan SIMD.
+Mot e409a6b6 misslyckades testen för destinationsalfa och maskerad
+RGB-kopiering. Gradius V matchade tidigare bilder vid 300, 400 och 500.

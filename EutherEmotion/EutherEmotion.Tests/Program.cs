@@ -515,6 +515,58 @@ internal static unsafe class Program
         }
     }
 
+    private static void TestDestinationAlpha()
+    {
+        using var gs = new Core.Video.SoftwareGsRenderer();
+        foreach (uint format in new uint[] { 0, 1, 2, 10 })
+        foreach (uint mode in new uint[] { 0, 1 })
+        foreach (uint bit in new uint[] { 0, 1 })
+        {
+            gs.Reset();
+            gs.WriteInternalRegister(0x4C, (format << 24) | 0x10000);
+            gs.WriteInternalRegister(0x4E, 0x100);
+            gs.WriteInternalRegister(0x47, 0x34000 | (mode << 15));
+            uint original = bit << (format >= 2 ? 15 : 31);
+            BinaryPrimitives.WriteUInt32LittleEndian(gs.Vram, original);
+            gs.WriteInternalRegister(0, 6);
+            gs.WriteInternalRegister(1, 0x80708090);
+            gs.WriteInternalRegister(5, 0);
+            gs.WriteInternalRegister(5, (42ul << 32) | (1ul << 20) | 16);
+            bool pass = format == 1 || bit == mode;
+            AssertEq(BinaryPrimitives.ReadUInt32LittleEndian(gs.Vram) != original, pass, "DATE color");
+            AssertEq(BinaryPrimitives.ReadUInt32LittleEndian(gs.Vram[0x201800..]),
+                pass ? 42u : 0u, "DATE depth");
+        }
+    }
+
+    private static void TestSubtractSprites()
+    {
+        using var fast = new Core.Video.SoftwareGsRenderer();
+        using var reference = new Core.Video.SoftwareGsRenderer();
+        foreach (var gs in new[] { fast, reference })
+        {
+            gs.Reset();
+            new Random(276).NextBytes(gs.Vram);
+        }
+        foreach (uint format in new uint[] { 0, 1 })
+        foreach (ulong test in new ulong[] { 0x30000, 0x34000, 0x3C000 })
+        foreach (ulong blend in new ulong[] { 0x80000000A4, 0x42 })
+        {
+            foreach (var gs in new[] { fast, reference })
+            {
+                gs.WriteInternalRegister(0x4C, (0x12003004ul << 32) | ((ulong)format << 24) | 0x201FF);
+                // Enabling an ALWAYS alpha test forces the general pixel path.
+                gs.WriteInternalRegister(0x47, gs == fast ? test : test | 3);
+                gs.WriteInternalRegister(0x42, blend);
+                gs.WriteInternalRegister(0, 0x46);
+                gs.WriteInternalRegister(1, blend == 0x42 ? 0x80F10360u : 0x33A07311u);
+                gs.WriteInternalRegister(5, 0);
+                gs.WriteInternalRegister(5, (112ul << 4) | (64ul << 20));
+            }
+            Assert(fast.Vram.SequenceEqual(reference.Vram), $"Subtract {format:X} {blend:X} {test:X}");
+        }
+    }
+
     private static void TestBlendedSpriteFills()
     {
         using var fast = new Core.Video.SoftwareGsRenderer();
@@ -552,9 +604,32 @@ internal static unsafe class Program
             new Random(722).NextBytes(gs.Vram);
         }
 
+        foreach (ulong blend in new ulong[] { 0x80000000A4, 0x80000000A8 })
+        foreach (ulong mask in new ulong[] { 0, 0x3FFF })
+        foreach (ulong source in new ulong[] { 0, 0x3FE0, 0x240 })
+        foreach (bool reverse in new[] { false, true })
+        {
+            foreach (var gs in new[] { fast, reference })
+            {
+                gs.WriteInternalRegister(0x4C, (mask << 32) | 0x02020000);
+                gs.WriteInternalRegister(0x47, gs == fast ? 0x30000ul : 0x30003ul);
+                gs.WriteInternalRegister(0x42, blend);
+                gs.WriteInternalRegister(6, source | (2ul << 14) | (2ul << 20) |
+                    (7ul << 26) | (6ul << 30) | (1ul << 34) | (1ul << 35));
+                gs.WriteInternalRegister(0, 0x156);
+                const ulong uv = (142ul << 4) | (79ul << 20);
+                gs.WriteInternalRegister(3, reverse ? uv : 0);
+                gs.WriteInternalRegister(5, (3ul << 4) | (5ul << 20));
+                gs.WriteInternalRegister(3, reverse ? 0 : uv);
+                gs.WriteInternalRegister(5, (113ul << 4) | (71ul << 20));
+            }
+            Assert(fast.Vram.SequenceEqual(reference.Vram), "RGB5551 DECAL feedback, subtraction and wrap");
+        }
+
         // FB_ONLY on alpha failure and ALWAYS both write just the framebuffer
         // when Z writes are masked. Force the latter down the scalar path.
         foreach (uint texture in new uint[] { 0, 1 })
+        foreach (ulong tfx in new ulong[] { 0, 1, 2, 3 })
         foreach (uint source in new uint[] { 0, 0x3FE0, 0x240 })
         foreach (bool reverse in new[] { false, true })
         {
@@ -565,7 +640,7 @@ internal static unsafe class Program
                 gs.WriteInternalRegister(0x47, gs == fast ? 0x31001ul : 0x30003ul);
                 gs.WriteInternalRegister(0x42, 0x8000000064);
                 gs.WriteInternalRegister(6, source | (2ul << 14) | ((ulong)texture << 20) |
-                    (7ul << 26) | (6ul << 30) | (1ul << 34));
+                    (7ul << 26) | (6ul << 30) | (1ul << 34) | (tfx << 35));
                 gs.WriteInternalRegister(0, 0x156);
                 gs.WriteInternalRegister(1, 0x80808080);
                 const ulong uv = (142ul << 4) | (79ul << 20);
@@ -1984,6 +2059,8 @@ internal static unsafe class Program
         Run("GS full queue blocks and changing triangle blend modes", TestGsQueueBoundary);
         Run("GS parallel bands, order and alias fallback", TestGsBands);
         Run("GS threaded command ordering, IRQ, reset and shutdown", TestGsQueue);
+        Run("GS destination alpha gates color and Z", TestDestinationAlpha);
+        Run("GS subtractive sprite blocks", TestSubtractSprites);
         Run("GS blended sprite fills", TestBlendedSpriteFills);
         Run("GS masked RGB sprite copies", TestSpriteCopies);
         Run("GS depth blocks and alias fallback", TestGsDepthBlocks);
