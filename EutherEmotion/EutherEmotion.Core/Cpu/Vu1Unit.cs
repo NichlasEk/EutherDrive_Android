@@ -18,6 +18,8 @@ public sealed unsafe partial class Vu1Unit
     public readonly Vector128<float>[] Vf = new Vector128<float>[32];
     public readonly ushort[] Vi = new ushort[16];
     public Vector128<float> Acc;
+    private ulong _macPipeline;
+    private ushort _mac;
     public uint ClipFlags { get; private set; }
     public float Q = 1.0f;
     public float P = 0.0f;
@@ -49,6 +51,8 @@ public sealed unsafe partial class Vu1Unit
         Vf[0] = Vector128.Create(0f, 0f, 0f, 1f);
         Acc = Vector128<float>.Zero;
         ClipFlags = 0;
+        _macPipeline = 0;
+        _mac = 0;
         Q = 1.0f;
         P = 0.0f;
         I = 0.0f;
@@ -123,6 +127,7 @@ public sealed unsafe partial class Vu1Unit
             // Only a branch from the preceding pair redirects this pair's successor.
             uint successor = branchTarget != NoBranch ? branchTarget & 0x3FF8u : nextPc;
             branchTarget = NoBranch;
+            AdvanceMac();
             if ((upper & 0x7FF) != 0x2FF) ExecuteUpper(upper); // Upper NOP
             if (iBit)
             {
@@ -177,9 +182,38 @@ public sealed unsafe partial class Vu1Unit
         Vf[reg] = dest == 15 ? val : Vector128.ConditionalSelect(LaneMasks[dest], val, Vf[reg]);
     }
 
+    // Each instruction pair sees the flags produced four pairs earlier.
+    // NOPs and loads advance time without replacing the newest result.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void AdvanceMac()
+    {
+        _mac = (ushort)(_macPipeline >> 48);
+        _macPipeline = (_macPipeline << 16) | (ushort)_macPipeline;
+    }
+
+    private static ReadOnlySpan<byte> ReverseLanes => [0, 8, 4, 12, 2, 10, 6, 14, 1, 9, 5, 13, 3, 11, 7, 15];
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void RecordMac(Vector128<float> value, uint dest)
+    {
+        // The VU uses bit 3 for X. Host movemasks use bit 0 for X.
+        uint signs = Vector128.ExtractMostSignificantBits(value);
+        uint zeros = Vector128.ExtractMostSignificantBits(Vector128.Equals(value, Vector128<float>.Zero));
+        uint flags = ((uint)ReverseLanes[(int)signs] << 4) | ReverseLanes[(int)zeros];
+        _macPipeline = (_macPipeline & ~0xFFFFul) | (flags & (dest * 0x11));
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void WriteArithmetic(int reg, Vector128<float> value, uint dest)
+    {
+        RecordMac(value, dest); // VF0 discards the vector but still sets flags.
+        WriteVf(reg, value, dest);
+    }
+
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void WriteAcc(Vector128<float> val, uint dest)
     {
+        RecordMac(val, dest);
         Acc = dest == 15 ? val : Vector128.ConditionalSelect(LaneMasks[dest], val, Acc);
     }
 
@@ -199,20 +233,20 @@ public sealed unsafe partial class Vu1Unit
 
         switch (funct)
         {
-            case 0x00: WriteVf(fd, s + Vector128.Create(t.GetElement(0)), dest); break;
-            case 0x01: WriteVf(fd, s + Vector128.Create(t.GetElement(1)), dest); break;
-            case 0x02: WriteVf(fd, s + Vector128.Create(t.GetElement(2)), dest); break;
-            case 0x03: WriteVf(fd, s + Vector128.Create(t.GetElement(3)), dest); break;
-            case 0x04: WriteVf(fd, s - Vector128.Create(t.GetElement(0)), dest); break;
-            case 0x05: WriteVf(fd, s - Vector128.Create(t.GetElement(1)), dest); break;
-            case 0x06: WriteVf(fd, s - Vector128.Create(t.GetElement(2)), dest); break;
-            case 0x07: WriteVf(fd, s - Vector128.Create(t.GetElement(3)), dest); break;
-            case 0x08: WriteVf(fd, Acc + s * Vector128.Create(t.GetElement(0)), dest); break;
-            case 0x09: WriteVf(fd, Acc + s * Vector128.Create(t.GetElement(1)), dest); break;
-            case 0x0A: WriteVf(fd, Acc + s * Vector128.Create(t.GetElement(2)), dest); break;
-            case 0x0B: WriteVf(fd, Acc + s * Vector128.Create(t.GetElement(3)), dest); break;
+            case 0x00: WriteArithmetic(fd, s + Vector128.Create(t.GetElement(0)), dest); break;
+            case 0x01: WriteArithmetic(fd, s + Vector128.Create(t.GetElement(1)), dest); break;
+            case 0x02: WriteArithmetic(fd, s + Vector128.Create(t.GetElement(2)), dest); break;
+            case 0x03: WriteArithmetic(fd, s + Vector128.Create(t.GetElement(3)), dest); break;
+            case 0x04: WriteArithmetic(fd, s - Vector128.Create(t.GetElement(0)), dest); break;
+            case 0x05: WriteArithmetic(fd, s - Vector128.Create(t.GetElement(1)), dest); break;
+            case 0x06: WriteArithmetic(fd, s - Vector128.Create(t.GetElement(2)), dest); break;
+            case 0x07: WriteArithmetic(fd, s - Vector128.Create(t.GetElement(3)), dest); break;
+            case 0x08: WriteArithmetic(fd, Acc + s * Vector128.Create(t.GetElement(0)), dest); break;
+            case 0x09: WriteArithmetic(fd, Acc + s * Vector128.Create(t.GetElement(1)), dest); break;
+            case 0x0A: WriteArithmetic(fd, Acc + s * Vector128.Create(t.GetElement(2)), dest); break;
+            case 0x0B: WriteArithmetic(fd, Acc + s * Vector128.Create(t.GetElement(3)), dest); break;
             case >= 0x0C and <= 0x0F: // MSUBbc
-                WriteVf(fd, Acc - s * Vector128.Create(t.GetElement((int)funct & 3)), dest);
+                WriteArithmetic(fd, Acc - s * Vector128.Create(t.GetElement((int)funct & 3)), dest);
                 break;
             case >= 0x10 and <= 0x13:
                 WriteVf(fd, Vector128.Max(s, Vector128.Create(t.GetElement((int)funct & 3))), dest);
@@ -224,19 +258,19 @@ public sealed unsafe partial class Vu1Unit
             case 0x1F: WriteVf(fd, Vector128.Min(s, Vector128.Create(I)), dest); break;
             case 0x2B: WriteVf(fd, Vector128.Max(s, t), dest); break;
             case 0x2F: WriteVf(fd, Vector128.Min(s, t), dest); break;
-            case 0x18: WriteVf(fd, s * Vector128.Create(t.GetElement(0)), dest); break;
-            case 0x19: WriteVf(fd, s * Vector128.Create(t.GetElement(1)), dest); break;
-            case 0x1A: WriteVf(fd, s * Vector128.Create(t.GetElement(2)), dest); break;
-            case 0x1B: WriteVf(fd, s * Vector128.Create(t.GetElement(3)), dest); break;
-            case 0x1C: WriteVf(fd, s * Vector128.Create(Q), dest); break; // MULq
-            case 0x1E: WriteVf(fd, s * Vector128.Create(I), dest); break; // MULi
-            case 0x20: WriteVf(fd, s + Vector128.Create(Q), dest); break; // ADDq
-            case 0x22: WriteVf(fd, s + Vector128.Create(I), dest); break; // ADDi
-            case 0x28: WriteVf(fd, s + t, dest); break;
-            case 0x29: WriteVf(fd, Acc + s * t, dest); break;
-            case 0x2A: WriteVf(fd, s * t, dest); break;
-            case 0x2D: WriteVf(fd, Acc - s * t, dest); break;
-            case 0x2C: WriteVf(fd, s - t, dest); break;
+            case 0x18: WriteArithmetic(fd, s * Vector128.Create(t.GetElement(0)), dest); break;
+            case 0x19: WriteArithmetic(fd, s * Vector128.Create(t.GetElement(1)), dest); break;
+            case 0x1A: WriteArithmetic(fd, s * Vector128.Create(t.GetElement(2)), dest); break;
+            case 0x1B: WriteArithmetic(fd, s * Vector128.Create(t.GetElement(3)), dest); break;
+            case 0x1C: WriteArithmetic(fd, s * Vector128.Create(Q), dest); break; // MULq
+            case 0x1E: WriteArithmetic(fd, s * Vector128.Create(I), dest); break; // MULi
+            case 0x20: WriteArithmetic(fd, s + Vector128.Create(Q), dest); break; // ADDq
+            case 0x22: WriteArithmetic(fd, s + Vector128.Create(I), dest); break; // ADDi
+            case 0x28: WriteArithmetic(fd, s + t, dest); break;
+            case 0x29: WriteArithmetic(fd, Acc + s * t, dest); break;
+            case 0x2A: WriteArithmetic(fd, s * t, dest); break;
+            case 0x2D: WriteArithmetic(fd, Acc - s * t, dest); break;
+            case 0x2C: WriteArithmetic(fd, s - t, dest); break;
             case 0x3C:
             case 0x3D:
             case 0x3E:
@@ -440,6 +474,15 @@ public sealed unsafe partial class Vu1Unit
 
         switch (op)
         {
+            case 0x18: // FMEQ
+                Vi[ft & 15] = (ushort)(_mac == Vi[fs & 15] ? 1 : 0);
+                break;
+            case 0x1A: // FMAND
+                Vi[ft & 15] = (ushort)(_mac & Vi[fs & 15]);
+                break;
+            case 0x1B: // FMOR
+                Vi[ft & 15] = (ushort)(_mac | Vi[fs & 15]);
+                break;
             case 4 or 5 or 8 or 9:
                 ExecuteInteger(lower);
                 break;

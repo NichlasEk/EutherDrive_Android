@@ -94,6 +94,8 @@ public sealed unsafe partial class Vu1Unit
         {
             uint lower = (uint)pair, upper = (uint)(pair >> 32);
             pc = (pc + 8) & 0x3FF8;
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Call, ((Action)AdvanceMac).Method);
             if ((upper & 0x7FF) != 0x2FF && !EmitVector(il, upper)) Emit(ExecuteUpper, upper);
             // After the first pair VI0 can only change on an integer write
             // or an address increment. Unknown lower operations always reset it.
@@ -196,7 +198,8 @@ public sealed unsafe partial class Vu1Unit
             _ => null
         };
         if (operation == null) return false;
-        if (!acc && fd == 0) return true;
+        bool setsMac = op is not (>= 0x10 and <= 0x17 or 0x1D or 0x1F or 0x2B or 0x2F);
+        if (!acc && !setsMac && fd == 0) return true;
         bool multiplyAdd = op is >= 8 and <= 11 or 0x29;
         il.Emit(OpCodes.Ldarg_0);
         if (!acc) il.Emit(OpCodes.Ldc_I4, fd);
@@ -216,7 +219,8 @@ public sealed unsafe partial class Vu1Unit
         if (multiplySubtract) il.Emit(OpCodes.Call, ((Func<Vec, Vec, Vec>)Vector128.Subtract).Method);
         if (multiplyAdd) il.Emit(OpCodes.Call, ((Func<Vec, Vec, Vec>)Vector128.Add).Method);
         il.Emit(OpCodes.Ldc_I4, mask);
-        il.Emit(OpCodes.Call, acc ? ((Action<Vec, uint>)WriteAcc).Method : ((Action<int, Vec, uint>)WriteVf).Method);
+        il.Emit(OpCodes.Call, acc ? ((Action<Vec, uint>)WriteAcc).Method :
+            setsMac ? ((Action<int, Vec, uint>)WriteArithmetic).Method : ((Action<int, Vec, uint>)WriteVf).Method);
         return true;
     }
 }

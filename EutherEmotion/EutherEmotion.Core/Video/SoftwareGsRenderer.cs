@@ -1359,6 +1359,11 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         // half of the product is the exact quotient. Area one has no interior.
         ulong depthScale = !flatDepth && !ignoreDepth && area is > 1 and <= 65536
             ? ulong.MaxValue / (ulong)area + 1 : 0;
+        // GEQUAL with RGB_ONLY on alpha failure still tests depth for every
+        // fragment. Reject hidden pixels before color and texture interpolation.
+        ulong test = _testReg[ctx];
+        bool earlyZ24 = (test & 0x7F00F) == 0x5300B && _zFormat[ctx] == 0x31 && _fbPsm[ctx] == 0;
+        uint zBase = _zbufBase[ctx];
         bool indexedZ16 = Vector128.IsHardwareAccelerated && indexed && !useUv && _testReg[ctx] == 0x5000D &&
             _zFormat[ctx] is 0x32 or 0x3A && _fbPsm[ctx] == 0 && _fbMask[ctx] == 0xFF000000 &&
             area <= (1 << 24) && BitConverter.IsLittleEndian;
@@ -1427,6 +1432,21 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
             for (int x = minX + first; x <= minX + last; x++, e0 += dx0, e1 += dx1, e2 += dx2)
             {
                 long w0 = e0, w1 = e1, w2 = e2;
+                uint z = v2.Z;
+                if (!flatDepth && !ignoreDepth)
+                {
+                    ulong n = (ulong)(w0 * v0.Z + w1 * v1.Z + w2 * v2.Z);
+                    z = depthScale != 0 ? (uint)Math.BigMul(n, depthScale, out _) : (uint)(n / (ulong)area);
+                }
+                int depthOffset = 0;
+                uint previous = 0;
+                if (earlyZ24)
+                {
+                    z &= 0xFFFFFF;
+                    depthOffset = (int)GsLayout.Address(zBase, width, x, y, 0x31);
+                    previous = BinaryPrimitives.ReadUInt32LittleEndian(_vram.AsSpan(depthOffset, 4));
+                    if (z < (previous & 0xFFFFFF)) continue;
+                }
                 uint srcRgba = color;
                 byte r = v2.R, g = v2.G, b = v2.B, a = v2.A;
                 if (!flatColor)
@@ -1481,11 +1501,14 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
                 }
 
                 if (discardTransparent && srcRgba < 0x01000000) continue;
-                uint z = v2.Z;
-                if (!flatDepth && !ignoreDepth)
+                if (earlyZ24)
                 {
-                    ulong n = (ulong)(w0 * v0.Z + w1 * v1.Z + w2 * v2.Z);
-                    z = depthScale != 0 ? (uint)Math.BigMul(n, depthScale, out _) : (uint)(n / (ulong)area);
+                    bool pass = (srcRgba >> 24) >= (byte)(test >> 4);
+                    if (pass && !_zbufMask[ctx])
+                        BinaryPrimitives.WriteUInt32LittleEndian(_vram.AsSpan(depthOffset, 4), (previous & 0xFF000000) | z);
+                    uint mask = _fbMask[ctx] | (pass ? 0u : 0xFF000000u);
+                    CommitColor32(ctx, baseAddr, width, x, y, srcRgba, alphaBlend, mask);
+                    continue;
                 }
                 CommitPixel(ctx, baseAddr, width, x, y, z, srcRgba, alphaBlend);
             }

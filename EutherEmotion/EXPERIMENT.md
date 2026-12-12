@@ -1868,3 +1868,24 @@ XGKICK. Mät rasterisering och kontrollera projektion före optimering.
 Inget speltest efter menyn eller lyssningstest. Gradius V visade bild
 i ett kort startprov på 288 bildrutor. Release gav 79 godkända tester
 både med och utan hårdvaruintrinsics.
+
+## 2026-12-12 – God of War II, VU1-flaggor och tidigt djuptest
+
+Spelets VU1-program jämför MAC-flaggor fyra instruktionspar efter
+aritmetik med VF0 som mål. Tolken och JIT sparar nu tecken och nollor
+även när vektorn kastas. FMEQ, FMAND och FMOR läser det fördröjda
+resultatet. Underflöde och överflöde återstår. I huvudmenyn syns
+nu en sammanhängande bakgrund med tyg och pelare. Bilden har kvar
+kantiga detaljer och 3D-scenen behöver granskas vidare.
+
+Bildruta 300 gav 241 430 ackumulerade primitiver mot 1 912 962 före
+ändringen. Steget 299–300 gav 6 034. För Z24 med GEQUAL och RGB_ONLY
+vid misslyckat alfatest kan dolda fragment förkastas före texturläsning.
+Genomsnittlig tid inklusive bilduttag i separat adapter för bildrutorna
+270–300 var 402 ms med flaggor och 314 ms med tidigt djuptest.
+Samtidiga processer varierade så tiderna är ungefärliga. Vid 270, 280,
+290 och 300 var bildbuffertarna byteidentiska före och efter djuptestet
+och mellan VU1-tolk och JIT. Huvudmenyn verifierades i öppet UI.
+Inget speltest efter menyn. Release gav 81 godkända tester med och utan
+hårdvaruintrinsics.
+Gradius V matchade tidigare bildbuffertar vid 300, 400 och 500.

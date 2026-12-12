@@ -1410,6 +1410,38 @@ internal static unsafe class Program
         foreach (ulong word in data) gs.WriteInternalRegister(0x54, word);
     }
 
+    private static void TestEarlyDepth24()
+    {
+        using var gs = new Core.Video.SoftwareGsRenderer();
+        gs.Reset();
+        gs.WriteInternalRegister(0x47, 0x5360B); // GEQUAL, alpha >= 96, RGB_ONLY
+        const int depth = 0x20180C, color = 12; // (1,1)
+        uint Read(int address) => BinaryPrimitives.ReadUInt32LittleEndian(gs.Vram[address..]);
+        void Draw(uint z, uint rgba, bool maskZ = false)
+        {
+            gs.WriteInternalRegister(0x4E, 0x01000100ul | (maskZ ? 1ul << 32 : 0));
+            gs.WriteInternalRegister(0, 3);
+            gs.WriteInternalRegister(1, rgba);
+            ulong xyz = (ulong)z << 32;
+            gs.WriteInternalRegister(5, xyz);
+            gs.WriteInternalRegister(5, xyz | 64);
+            gs.WriteInternalRegister(5, xyz | (4ul << 20));
+        }
+
+        BinaryPrimitives.WriteUInt32LittleEndian(gs.Vram[depth..], 0xEE000004);
+        Draw(0xFF000003, 0x80112233);
+        AssertEq(Read(color), 0u, "High byte ignored for Z24");
+        Draw(4, 0x60112233);
+        AssertEq(Read(color), 0x60112233u, "Equality passes both tests");
+        Draw(5, 0x5F445566);
+        AssertEq(Read(color), 0x60445566u, "Failed alpha preserves destination alpha");
+        AssertEq(Read(depth), 0xEE000004u, "Failed alpha preserves depth");
+        Draw(7, 0x80112233, true);
+        AssertEq(Read(depth), 0xEE000004u, "Masked depth");
+        Draw(6, 0x80445566);
+        AssertEq(Read(depth), 0xEE000006u, "Z24 update preserves upper byte");
+    }
+
     private static void TestTriangleDepth()
     {
         using var gs = new Core.Video.SoftwareGsRenderer();
@@ -1634,6 +1666,8 @@ internal static unsafe class Program
         Run("SPU2 one audio period per RunFrame", TestSpuFrameClock);
         Run("SPU2 final ADPCM block and audio history", TestSpuHistory);
         Run("SPU2 48-voice PS-ADPCM decoder & stereo mixer", TestSpu2Adpcm);
+        Run("GS early Z24 and RGB_ONLY", TestEarlyDepth24);
+        Run("VU1 MAC flags and latency", TestVuMacLatency);
         Run("VU1 masked accumulator and multiply-subtract", TestVuSubtract);
         Run("SIO2 DualShock 2 Port 0 controller protocol", TestDualShock2Sio2);
         Run("EE JIT revalidates every word at the page boundary", TestJitShortCode);
@@ -2178,6 +2212,43 @@ internal static unsafe class Program
         AssertEq(rate, 48000, "SPU2 sample rate");
         AssertEq(ch, 2, "SPU2 channels");
         Assert(pcm[0] != 0 && pcm[1] != 0, "SPU2 decoded non-zero stereo PCM");
+    }
+
+    private static void TestVuMacLatency()
+    {
+        foreach (bool jit in new[] { false, true })
+        {
+            using var system = new Ps2System { UseJit = jit };
+            var vu = system.Vu1;
+            vu.Vf[1] = Vector128.Create(-1f, 0f, 2f, -3f);
+            vu.Vi[1] = 0x94; // X/W negative and Y zero
+            vu.Vi[2] = 0xFF;
+            const uint nop = 0x2FF;
+            void Pair(uint index, uint upper, uint lower = 0x8000033C)
+            {
+                system.Bus.Write32(0x11008000u + index * 8, lower);
+                system.Bus.Write32(0x11008004u + index * 8, upper);
+            }
+            Pair(0, 0x01E00800); // ADDx vf0,vf1,vf0, discarding the vector
+            Pair(1, 0x00200800); // ADDx.w
+            Pair(2, nop);
+            Pair(3, nop, 0x30030800); // FMEQ before the first result is visible
+            Pair(4, nop, 0x30040800); // FMEQ vi4,vi1
+            Pair(5, nop, 0x34051000); // FMAND vi5,vi2
+            Pair(6, nop, 0x36060800); // FMOR vi6,vi1
+            Pair(7, 0x400002FF);
+            Pair(8, nop);
+            for (int i = 0; i < 160; i++)
+            {
+                vu.ExecuteMicro(0, 0, 0, 9);
+                AssertEq(vu.Vi[3], (ushort)0, "Early MAC read");
+                AssertEq(vu.Vi[4], (ushort)1, "Four-pair MAC latency");
+                AssertEq(vu.Vi[5], (ushort)0x10, "Masked W sign");
+                AssertEq(vu.Vi[6], (ushort)0x94, "Flags survive NOP");
+            }
+            if (jit && System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeCompiled && BitConverter.IsLittleEndian)
+                Assert(vu.CompiledPairs > 0, "Compiled flag reads");
+        }
     }
 
     private static void TestVuSubtract()
