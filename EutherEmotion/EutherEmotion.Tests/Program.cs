@@ -1349,6 +1349,21 @@ internal static unsafe class Program
         AssertEq(ps2.Vu1.Pc, 16u, "JALR uses old zero target");
         AssertEq(ps2.Vu1.StepLimitHits, 0L, "Both branches reached E delay");
     }
+    private static void TestBootArguments()
+    {
+        var ram = new byte[1024];
+        const string path = @"cdrom0:\GAME.ELF;1";
+        Ps2System.WriteBootArguments(ram, 128, path);
+        AssertEq(BitConverter.ToInt32(ram, 128), 1, "Boot argc");
+        int name = BitConverter.ToInt32(ram, 132);
+        AssertEq(BitConverter.ToInt32(ram, 136), 0, "Argument terminator");
+        Assert(Encoding.ASCII.GetString(ram, name, path.Length + 1) == path + "\0", "Boot filename");
+        var before = ram.ToArray();
+        foreach (uint address in new uint[] { 0, 3, 128, 1000, 0xfffffff0 })
+            Ps2System.WriteBootArguments(ram, address, "other");
+        Assert(before.SequenceEqual(ram), "Preserve existing or invalid argument buffers");
+    }
+
     private static void TestCdFraming()
     {
         string path = Path.GetTempFileName();
@@ -1361,6 +1376,17 @@ internal static unsafe class Program
             File.WriteAllBytes(path, image);
             using var disc = Core.Loader.Iso9660Disc.Open(path);
             var buffer = new byte[2353];
+            var drive = new Core.Iop.IopCdvd(_ => { }) { Disc = disc };
+            foreach (byte value in new byte[] { 1, 0, 0, 0, 1, 0, 0, 0 })
+                drive.Write8(5, value);
+            drive.Write8(4, 8);
+            AssertEq(drive.ReadSectorSize, 2064, "ReadDVD DMA stride");
+            Array.Fill(buffer, (byte)0xCC);
+            Assert(drive.ReadNextSector(buffer), "Read DVD sector");
+            AssertEq(BinaryPrimitives.ReadUInt32BigEndian(buffer), 0x20030001u, "DVD sector ID");
+            Assert(buffer.AsSpan(12, 2048).SequenceEqual(image.AsSpan(2048, 2048)), "DVD payload");
+            AssertEq(buffer[2064], (byte)0xCC, "DVD DMA boundary");
+            Assert(!drive.HasPendingRead, "DVD read complete");
             foreach (int size in new[] { 2048, 2328, 2340, 2352 })
             {
                 Array.Fill(buffer, (byte)0xCC);
@@ -1545,7 +1571,8 @@ internal static unsafe class Program
 
     public static int Main()
     {
-        Run("CD raw sector framing from ISO", TestCdFraming);
+        Run("Fast boot CRT arguments", TestBootArguments);
+        Run("CD and DVD sector framing from ISO", TestCdFraming);
         Run("GS 16-bit FRAME, Z24 and RGB_ONLY", TestGsSurfaceFormats);
         Run("GS attribute selection with PRMODECONT", TestGsPrimMode);
         Run("GS translucent triangle strip owns shared edge once", TestGsSharedEdge);

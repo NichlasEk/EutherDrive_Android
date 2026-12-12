@@ -12,4 +12,7 @@
     <EmbeddedResource Include="Video/Palette.cl" />
   </ItemGroup>
 
+  <ItemGroup>
+    <InternalsVisibleTo Include="EutherEmotion.Tests" />
+  </ItemGroup>
 </Project>

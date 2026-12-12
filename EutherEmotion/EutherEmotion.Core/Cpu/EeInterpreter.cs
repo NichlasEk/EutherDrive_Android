@@ -21,6 +21,7 @@ public sealed unsafe class EeInterpreter
     /// Receives the syscall number in $v1 (reg 3). Return true if handled by HLE.
     /// </summary>
     public Func<int, bool>? HleSyscallHandler { get; set; }
+    internal Action<uint>? OnExceptionReturn { get; set; }
 
     /// <summary>Optional trace callback invoked before each executed instruction (pc, opcode).</summary>
     public Action<uint, uint>? TraceHook { get; set; }
@@ -709,6 +710,7 @@ public sealed unsafe class EeInterpreter
                         }
                         State.NextPc = State.Pc + 4;
                         State.BranchPending = 0;
+                        OnExceptionReturn?.Invoke(State.Pc);
                         _pcOverridden = true;
                         break;
                     }

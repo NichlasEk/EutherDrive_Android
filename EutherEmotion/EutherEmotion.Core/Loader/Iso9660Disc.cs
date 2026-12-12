@@ -134,6 +134,15 @@ public sealed class Iso9660Disc : IDisposable
         if (dest.Length < requestedBytes || lsn >= Info.TotalSectors)
             return false;
 
+        // ReadDVD transfers a 12-byte prefix and four trailing EDC bytes.
+        if (requestedBytes == 2064)
+        {
+            var sector = dest[..2064];
+            sector.Clear();
+            BinaryPrimitives.WriteUInt32BigEndian(sector, 0x20030000u + lsn);
+            return ReadSector(lsn, sector.Slice(12, 2048));
+        }
+
         // A cooked CD image omits the Mode 2 Form 1 framing. CDVD clients
         // asking for 2340/2352 bytes still expect the payload after the header.
         if (_sectorSize == 2048 && !Info.IsDvd && requestedBytes is 2328 or 2340 or 2352)

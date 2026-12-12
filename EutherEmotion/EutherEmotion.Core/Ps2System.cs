@@ -106,6 +106,7 @@ public sealed class Ps2System : IDisposable
         HleElfMode = false;
         IopEnabled = false;
         Ee.HleSyscallHandler = null;
+        Ee.OnExceptionReturn = null;
     }
 
     public void LoadBios(string path) => LoadBios(File.ReadAllBytes(path));
@@ -211,7 +212,39 @@ public sealed class Ps2System : IDisposable
         Ee.State.WriteGprS32(4, 0);            // argc = 0
         Ee.State.WriteGprS32(5, 0);            // argv = null
 
+        // Fast boot bypasses ExecPS2. The CRT clears registers and obtains
+        // argc/argv from the buffer filled by the kernel's SetupThread.
+        string executable = @"cdrom0:\" + MountedDisc.Info.BootElfPath.Replace('/', '\\');
+        Ee.HleSyscallHandler = id =>
+        {
+            if (id != 60) return false;
+            uint address = Ee.State.ReadGprU32(7);
+            uint resume = Ee.State.Pc;
+            Ee.HleSyscallHandler = null;
+            Ee.OnExceptionReturn = pc =>
+            {
+                if (pc != resume) return;
+                Ee.OnExceptionReturn = null;
+                WriteBootArguments(Memory.GetMainRamSpan(), address, executable);
+            };
+            return false;
+        };
+
         return (MountedDisc.Info, elfRes, bootSteps);
+    }
+
+    internal static void WriteBootArguments(Span<byte> ram, uint address, string executable)
+    {
+        const int offset = 4 + 16 * 4;
+        if (address == 0 || (address & 3) != 0 || executable.Length >= 256 ||
+            (long)address + offset + executable.Length + 1 > ram.Length) return;
+        var args = ram[(int)address..];
+        if (BitConverter.ToUInt32(args) != 0) return;
+        BitConverter.TryWriteBytes(args, 1);
+        BitConverter.TryWriteBytes(args[4..], address + offset);
+        BitConverter.TryWriteBytes(args[8..], 0);
+        int size = Encoding.ASCII.GetBytes(executable, args[offset..]);
+        args[offset + size] = 0;
     }
 
     public int RunInstructions(int count)

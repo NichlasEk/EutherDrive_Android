@@ -104,7 +104,7 @@ public sealed class IopCdvd
             _readLsn = (uint)(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24));
             _readSectorsLeft = (uint)(p[4] | (p[5] << 8) | (p[6] << 16) | (p[7] << 24));
             byte dataPattern = (cmd == 0x06 && p.Length >= 11) ? p[10] : (byte)0;
-            _readSectorSize = dataPattern switch
+            _readSectorSize = cmd == 0x08 ? 2064 : dataPattern switch
             {
                 1 => 2328,
                 2 => 2340,

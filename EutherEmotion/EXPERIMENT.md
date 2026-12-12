@@ -1829,3 +1829,21 @@ AVX och AVX2, två processorer utan hårdvaruintrinsics samt dold
 OpenCL-drivrutin. PS2-lösningen byggde utan varningar eller fel.
 UI byggde med 504 varningar och noll fel. Kärnans SHA-256 var
 identisk i UI, PS2-lösningen och båda slutproven.
+
+## 2026-12-12 – God of War II, start från DVD
+
+Med amerikansk BIOS 1.60 och snabbstart från ISO gav 4 000 bildrutor
+noll GS-primitiver och inga CDVD-läskommandon efter ELF-inläsningen.
+Spelet fick tomma startargument. Med cdrom0-sökvägen i argv efter
+SetupThread laddade spelet om IOP och läste skivan, men drivrutinen
+upprepade läsningar av sektor 16, 48 och 32.
+
+Med 2 064 byte per ReadDVD-sektor och nyttodata vid offset 12 nådde
+500 bildrutor 413 läskommandon och 327 362 GS-primitiver. Sony-introt
+syntes i UI. Därefter syntes stora färgfält. Spelbarhet och ljud är
+obekräftade. DVD-ramen har ett förenklat sektor-ID och nollade
+kontrollfält. Läsning på andra lagret har inte verifierats.
+
+Gradius V nådde 3 694 GS-primitiver och 242 läskommandon på 500
+bildrutor med CD-sektorer på 2 340 byte. Release gav 78 godkända
+tester och inga fel.
