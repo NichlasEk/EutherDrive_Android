@@ -1679,3 +1679,80 @@ AVX och AVX2, två processorer utan hårdvaruintrinsics samt dold
 OpenCL-drivrutin. PS2-lösningen byggde utan varningar eller fel.
 UI byggde med 504 varningar och noll fel. Kärnans SHA-256 var
 identisk i UI, PS2-lösningen och det sista adapterprovet.
+
+## 2026-12-12 – Villkorliga EE-hopp och kontroll av korta kodblock
+
+En instrumenterad körning av `83d9986b` gav 19 892 102 anrop till
+kompilerade EE-block under bildruta 3 401–3 700 i Gradius V. Av dessa
+hade 9 834 192 högst fyra instruktioner. I perf låg 14 445 av 50 663
+identifierade .NET-stickprov på huvudtråden i EeJit.RunBlock och
+1 453 i SequenceEqual. Instrumenteringen bidrar till kostnaden.
+
+EE-JIT kompilerar nu BLEZ, BGTZ, de villkorliga REGIMM-hoppen,
+BC1F och BC1T samt varianter där instruktionen efter hoppet hoppas
+över om villkoret är falskt. Villkoret läses före eventuell skrivning
+av returadressen. Ett uteblivet hopp med annullerad fördröjningsplats
+räknas som en instruktion. Kvarvarande budget kan användas direkt
+vid adressen efter fördröjningsplatsen.
+
+Block om två till fyra ord jämförs med två 64-bitarsläsningar.
+Vid fem till åtta ord används två 128-bitarsläsningar om det finns
+hårdvarustöd. De två läsningarna täcker hela blocket och kan överlappa.
+Längre block använder fortfarande SequenceEqual. Nya tester ändrar
+varje ord i block om två till nio instruktioner via en annan mappning
+vid en sidgräns. De jämför även CPU-tillståndet med enkelstegning vid
+tagna och uteblivna hopp, skrivning av länkregistret och delade budgetar.
+
+### Isolerad kontroll av korta block
+
+En ring med 32 block med direkt hopp och räknarökning efter hoppet
+kördes på logisk CPU 10 med `DOTNET_TieredCompilation=0`. Varje
+mätvarv om 250 000 intervall körde fyra miljoner block. Tabellen visar
+medeltiden för andra varvet i två processer per variant, i ordningen
+A, B, B, A. A har de nya hoppinstruktionerna, B är slutbygget.
+
+| Ord per block | A | B |
+| --- | ---: | ---: |
+| 2 | 90,8 ms | 69,5 ms |
+| 3 | 90,7 ms | 74,1 ms |
+| 4 | 100,8 ms | 76,2 ms |
+| 5 | 83,3 ms | 79,5 ms |
+| 8 | 91,7 ms | 77,5 ms |
+| 9 | 116,0 ms | 103,4 ms |
+| 16 | 111,2 ms | 98,7 ms |
+
+Även de längre blocken med oförändrad jämförelse varierade i tid.
+Mätningarna avser enbart dessa syntetiska loopar.
+
+### Gradius V, 3 800 bildrutor utan fönster
+
+Samma inmatning som tidigare i Ps2Adapter, OpenCL på RTX 4090 och
+trådad GS. Varianterna kördes i tabellordning. Profileringen ovan
+ingår inte. Försöket med tidigare kompilering ändrade poängtröskeln
+för hoppmål från 2 048 till 512 med bibehållna 32 anrop för stabila
+loopar. Det skapade nästan dubbelt så många kodblock som kontrollen
+och tog längre tid. Slutbygget behåller den ursprungliga tröskeln.
+
+| Variant | Totalt | 2 001–2 500 | 3 401–3 700 | EE-block |
+| --- | ---: | ---: | ---: | ---: |
+| Tidigare kompilering | 77,70 s | 49,5 bilder/s | 31,4 bilder/s | 6 886 |
+| Utökat hoppstöd | 74,60 s | 49,8 bilder/s | 34,0 bilder/s | 3 696 |
+| Kontroll | 74,89 s | 51,9 bilder/s | 32,9 bilder/s | 3 498 |
+| Hoppstöd och kortare kodkontroll | 72,62 s | 52,9 bilder/s | 34,6 bilder/s | 3 696 |
+
+Slutbygget tog 3,0 procent kortare tid än kontrollen i denna serie.
+Antalet kompilerade EE-instruktioner steg från 1 260 833 086 till
+1 338 618 763. GS Flush tog 504 ms under de 300 tunga bildrutorna
+mot 547 ms i kontrollen. En körning per variant på en delad värd ger
+ingen säker storlek på FPS-vinsten.
+
+Alla fyra varianter matchade tidigare 38 BGRA-bilder byte för byte
+och alla 38 ljudhashar för block om 100 bildrutor. Slutbygget körde
+1 316 GPU-grupper och 962 144 169 VU1-par utan träff på steggränsen.
+Android och öppet fönster ingick inte.
+
+76 av 76 tester passerade med standardval, krav på GPU, avstängda
+AVX och AVX2, två processorer utan hårdvaruintrinsics samt dold
+OpenCL-drivrutin. PS2-lösningen byggde utan varningar eller fel.
+UI byggde med 504 varningar och noll fel. Kärnans SHA-256 var
+identisk i UI, PS2-lösningen och det sista adapterprovet.

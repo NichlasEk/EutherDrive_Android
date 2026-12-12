@@ -1536,6 +1536,8 @@ internal static unsafe class Program
         Run("SPU2 final ADPCM block and audio history", TestSpuHistory);
         Run("SPU2 48-voice PS-ADPCM decoder & stereo mixer", TestSpu2Adpcm);
         Run("SIO2 DualShock 2 Port 0 controller protocol", TestDualShock2Sio2);
+        Run("EE JIT revalidates every word at the page boundary", TestJitShortCode);
+        Run("EE JIT signed, likely, link and COP1 branches", TestJitConditionalBranches);
         Run("EE JIT jumps, links and conditional transfers", TestJitTransfers);
         Run("EE JIT returns to hot code after interpreted jumps", TestJitReentry);
         Run("EE JIT partial slices, trace and code changes", TestJitSlices);
@@ -2102,6 +2104,100 @@ internal static unsafe class Program
         AssertEq(sio2.Read32(0x1F80_8264u), 0x5Au, "DS2 header");
         AssertEq(sio2.Read32(0x1F80_8264u), (uint)(0xFF & ~(1 << 3)), "DS2 Start pressed");
         AssertEq(sio2.Read32(0x1F80_8264u), (uint)(0xFF & ~(1 << 6)), "DS2 Cross pressed");
+    }
+
+    private static void TestJitShortCode()
+    {
+        using var ps2 = new Ps2System();
+        for (int length = 2; length <= 9; length++)
+        {
+            uint pc = 0x101000u - (uint)length * 4;
+            for (int changed = 0; changed < length; changed++)
+            {
+                // Place an untaken BNE and its delay slot at the page end.
+                for (int i = 0; i < length; i++)
+                    ps2.Bus.Write32(pc + (uint)i * 4, i == length - 2 ? EncodeI(5, 0, 0, 2) : 0);
+                for (int i = 0; i < 32; i++)
+                {
+                    ps2.Ee.Reset(pc);
+                    ps2.Jit.RunBlock(length);
+                }
+                AssertEq(ps2.Jit.CompiledBlockCount, 1, "Cached page-end block");
+                uint alias = (pc | 0x80000000u) + (uint)changed * 4;
+                ps2.Bus.Write32(alias, EncodeI(9, 0, 8, 73));
+                ps2.Ee.Reset(pc);
+                ps2.Jit.RunBlock(length);
+                AssertEq(ps2.Ee.State.ReadGprU32(8), 73u, $"Changed word {changed} of {length}");
+                AssertEq(ps2.Jit.CompiledBlockCount, 0, "Invalidate stale code");
+            }
+        }
+    }
+
+    private static void TestJitConditionalBranches()
+    {
+        using var ps2 = new Ps2System();
+        var cpu = ps2.Ee;
+        var reference = new EeInterpreter(ps2.Bus);
+        uint pc = 0x80100000;
+        void Compare(int budget)
+        {
+            reference.State = cpu.State;
+            for (int i = 0; i < budget; i++) reference.Step();
+            AssertEq(ps2.Jit.RunBlock(budget), budget, "Conditional branch budget");
+            EeState actual = cpu.State, expected = reference.State;
+            Assert(new ReadOnlySpan<byte>(&actual, sizeof(EeState)).SequenceEqual(
+                new ReadOnlySpan<byte>(&expected, sizeof(EeState))), $"Branch state at {pc:X8}, budget {budget}");
+        }
+
+        void Check(uint branch)
+        {
+            ps2.Bus.Write32(pc, branch);
+            // The link must be visible to the delay instruction, which also
+            // changes the register evaluated by the signed branches.
+            ps2.Bus.Write32(pc + 4, EncodeI(9, 31, 31, 3));
+            ps2.Bus.Write32(pc + 8, EncodeI(9, 10, 10, 7));
+            long before = ps2.Jit.CompiledInstructions;
+            ulong[] values = [0, 1, 0xFFFFFFFF, 1ul << 32, 1ul << 63, ulong.MaxValue];
+            for (int i = 0; i < 48; i++)
+            {
+                cpu.Reset(pc);
+                cpu.State.WriteGprU64(31, values[i % values.Length]);
+                cpu.State.SetFpuCondition((i & 1) != 0);
+                cpu.State.Cop0[Cop0Reg.Count] = uint.MaxValue;
+                Compare(2);
+            }
+            Assert(ps2.Jit.CompiledInstructions > before, $"Compiled branch {branch:X8}");
+            pc += 64;
+        }
+
+        foreach (uint op in new uint[] { 6, 7, 0x14, 0x15, 0x16, 0x17 })
+            Check(EncodeI(op, 31, 0, 5));
+        foreach (int rt in new[] { 0, 1, 2, 3, 16, 17, 18, 19 })
+            Check(EncodeI(1, 31, rt, -4));
+        for (int rt = 0; rt < 4; rt++)
+            Check(EncodeI(0x11, 8, rt, 5));
+
+        // BGTZL tests the decremented value. On exit its delay increment
+        // must be annulled and the next instruction must still run.
+        ps2.Bus.Write32(pc, EncodeI(9, 8, 8, -1));
+        ps2.Bus.Write32(pc + 4, EncodeI(0x17, 8, 0, -2));
+        ps2.Bus.Write32(pc + 8, EncodeI(9, 9, 9, 1));
+        ps2.Bus.Write32(pc + 12, EncodeI(9, 10, 10, 1));
+        for (int i = 0; i < 36; i++)
+        {
+            cpu.Reset(pc);
+            cpu.State.WriteGprU64(8, 5);
+            Compare(15);
+        }
+        AssertEq(cpu.State.ReadGprU32(9), 4u, "Final delay instruction annulled");
+        AssertEq(cpu.State.ReadGprU32(10), 1u, "Remaining budget reaches fallthrough");
+        for (int budget = 1; budget <= 15; budget++)
+        {
+            cpu.Reset(pc);
+            cpu.State.WriteGprU64(8, 5);
+            Compare(budget);
+            Compare(16 - budget);
+        }
     }
 
     private static void TestJitTransfers()

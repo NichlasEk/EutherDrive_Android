@@ -2,7 +2,7 @@
 
 **Senast uppdaterad:** 2026-12-12<br>
 **Branch:** `main`  
-**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **74/74** enhetstester gröna.
+**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **76/76** enhetstester gröna.
 
 ---
 
@@ -14,8 +14,8 @@
 - **VU1-JIT** kompilerar nu även korta loopar och instruktionsparet efter ett hopp. I Gradius V kördes 99,3 procent av paren kompilerat. Med OpenCL utan fönster tog 3 800 bildrutor 91,95 s. Början av banan nådde 45,2 bilder/s och det tyngre avsnittet 30,0 bilder/s i detta prov. Se [mätningarna](EXPERIMENT.md) för variationen mellan körningar.
 - **Valbar OpenCL-rendering på Linux** med `EUTHEREMOTION_GPU=1` återanvänder oförändrade ytor. Uppladdning av ytdata minskade 54 procent i det tunga grafikspåret. CPU är standard för GS.
 - **Indexerade trianglar med Z16 och Z16S** använder förberäknade kolumnadresser på CPU. Mjukvaru-GS förbereder palettordningen när paletten eller dess inställningar ändras. Med Vector256 beräknas textursida och position för åtta pixlar samtidigt på rader med minst åtta pixlar.
-- **EE-JIT** kompilerar nu även COP1-flyttal, registeröverföringar och läsning och skrivning av flyttal i minnet. Den återgår till kompilerade block efter tolkade hopp och prioriterar återkommande loopar.
-- **Gradius V med OpenCL efter timer- och COP1-ändringarna** nådde 50,3 bilder/s vid banstarten och 32,0 i det tunga avsnittet. Adapterprovet utan fönster tog 75,57 s för 3 800 bildrutor. Se [kontrollkörningen](EXPERIMENT.md).
+- **EE-JIT** kompilerar nu även COP1-flyttal, registeröverföringar och läsning och skrivning av flyttal i minnet. Den hanterar även teckentester, villkorliga hopp med länk, branch-likely och COP1-hopp. Korta kodblock valideras med överlappande läsningar.
+- **Gradius V med OpenCL och utökat hoppstöd** nådde 52,9 bilder/s vid banstarten och 34,6 i det tunga avsnittet. Adapterprovet utan fönster tog 72,62 s för 3 800 bildrutor. Se [kontrollkörningen](EXPERIMENT.md).
 - **Trådad grafikkö** skickar paket om 512 kommandon och rymmer 32 768 skrivningar. Med OpenCL på RTX 4090 utan fönster tog 3 800 bildrutor i Gradius V 95,90 och 100,35 s i två slutprov. Bakgrundslasten varierade kraftigt. Se [mätningarna](EXPERIMENT.md).
 - **EutherDrive-integration:** `Ps2Adapter` är kopplad i `EutherDrive.Core` och `EutherDrive.UI` med stöd för `.elf`, `.iso` (med automatisk BIOS-detektering) och 4 MB PS2 BIOS `.bin`.
 

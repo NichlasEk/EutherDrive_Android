@@ -34,6 +34,7 @@ public sealed unsafe class EeJit
     private static readonly int BranchTargetOffset = (int)Marshal.OffsetOf<EeState>(nameof(EeState.BranchTarget));
 
     private static readonly int GprOffset = (int)Marshal.OffsetOf<EeState>(nameof(EeState.Gpr));
+    private static readonly int Fcr31Offset = (int)Marshal.OffsetOf<EeState>(nameof(EeState.Fcr31));
     private static readonly int FprOffset = (int)Marshal.OffsetOf<EeState>(nameof(EeState.Fpr));
     private static readonly MethodInfo SingleMethod = typeof(EeInterpreter).GetMethod(
         nameof(EeInterpreter.ExecuteSingle), BindingFlags.Static | BindingFlags.NonPublic)!;
@@ -93,7 +94,7 @@ public sealed unsafe class EeJit
         uint target = state.BranchTarget;
         uint distance = state.Pc - target;
         if (distance is > 0 and <= 256 && _cache.TryGetValue(target, out var loop) &&
-            distance < loop.Code.Length * 4 && (loop.Code[^2] >> 26) is 4 or 5 &&
+            distance < loop.Code.Length * 4 && IsBranch(loop.Code[^2]) &&
             (short)loop.Code[^2] == 1 - loop.Code.Length)
         {
             int limit = Math.Min(maxInstructions, loop.Code.Length - (int)(distance >> 2));
@@ -136,7 +137,7 @@ public sealed unsafe class EeJit
                 }
                 sample.Cached = block;
             }
-            if (!words[..block.Code.Length].SequenceEqual(block.Code))
+            if (!MatchesCode(words[..block.Code.Length], block.Code))
             {
                 _cache.Remove(pc);
                 sample = default;
@@ -153,6 +154,26 @@ public sealed unsafe class EeJit
         }
         CompiledInstructions += compiled;
         return total + _interpreter.RunBlock(maxInstructions - total);
+    }
+
+    // A block has at least two words. Compare overlapping ends for small
+    // blocks so every byte is validated without reading beyond the page.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static bool MatchesCode(ReadOnlySpan<uint> words, ReadOnlySpan<uint> code)
+    {
+        if (code.Length <= 4)
+        {
+            var a = MemoryMarshal.AsBytes(words);
+            var b = MemoryMarshal.AsBytes(code);
+            return (MemoryMarshal.Read<ulong>(a) == MemoryMarshal.Read<ulong>(b)) &
+                   (MemoryMarshal.Read<ulong>(a[^8..]) == MemoryMarshal.Read<ulong>(b[^8..]));
+        }
+        if (Vector128.IsHardwareAccelerated && code.Length <= 8)
+        {
+            return (Vector128.Create(words) == Vector128.Create(code)) &
+                   (Vector128.Create(words[^4..]) == Vector128.Create(code[^4..]));
+        }
+        return words.SequenceEqual(code);
     }
 
     private Block? LookupOrCompile(uint pc, ReadOnlySpan<uint> words)
@@ -192,13 +213,66 @@ public sealed unsafe class EeJit
     private static bool IsJump(uint instr) =>
         (instr >> 26) is 2 or 3 || (instr & 0xFC00003Fu) is 8 or 9;
 
+    private static bool IsBranch(uint instr) => (instr >> 26) switch
+    {
+        1 => ((instr >> 16) & 31) is <= 3 or >= 16 and <= 19, // REGIMM branches only
+        4 or 5 or 6 or 7 or 0x14 or 0x15 or 0x16 or 0x17 => true,
+        0x11 => ((instr >> 16) & 0x3FF) is >= 0x100 and <= 0x103, // BC1
+        _ => false
+    };
+
+    // Leave the decision on the stack before writing a link or running the
+    // delay instruction. Return whether an untaken branch annuls its slot.
+    private static bool EmitBranchTest(ILGenerator il, uint instr)
+    {
+        uint op = instr >> 26;
+        int rs = (int)(instr >> 21) & 31, rt = (int)(instr >> 16) & 31;
+        bool invert;
+        if (op == 0x11) // BC1F / BC1T and likely variants
+        {
+            EmitFieldAddr(il, Fcr31Offset);
+            il.Emit(OpCodes.Ldind_U4);
+            il.Emit(OpCodes.Ldc_I4, 1 << 23);
+            il.Emit(OpCodes.And);
+            invert = (rt & 1) == 0;
+        }
+        else
+        {
+            EmitLoadGprU64(il, rs);
+            if (op == 1) // BLTZ / BGEZ, including link and likely variants
+            {
+                il.Emit(OpCodes.Ldc_I8, 0L);
+                il.Emit(OpCodes.Clt);
+                invert = (rt & 1) != 0;
+            }
+            else if (op is 6 or 7 or 0x16 or 0x17) // BLEZ / BGTZ
+            {
+                il.Emit(OpCodes.Ldc_I8, 0L);
+                il.Emit(OpCodes.Cgt);
+                invert = (op & 1) == 0;
+            }
+            else // BEQ / BNE
+            {
+                EmitLoadGprU64(il, rt);
+                il.Emit(OpCodes.Ceq);
+                invert = (op & 1) != 0;
+            }
+        }
+        if (invert)
+        {
+            il.Emit(OpCodes.Ldc_I4_0);
+            il.Emit(OpCodes.Ceq);
+        }
+        return op is 1 or 0x11 ? (rt & 2) != 0 : (op & 0x10) != 0;
+    }
+
     private static int BlockLength(ReadOnlySpan<uint> words)
     {
         int n = 0;
         while (n < Math.Min(64, words.Length))
         {
             uint instr = words[n];
-            if ((IsJump(instr) || (instr >> 26) is 4 or 5) &&
+            if ((IsJump(instr) || IsBranch(instr)) &&
                 n + 1 < words.Length && CanCompileStraightLine(words[n + 1]))
                 return n + 2;
             if (!CanCompileStraightLine(instr)) break;
@@ -233,7 +307,7 @@ public sealed unsafe class EeJit
 
         // A terminal transfer captures its destination before the delay slot.
         bool jump = IsJump(code[^2]);
-        bool branch = (code[^2] >> 26) is 4 or 5;
+        bool branch = IsBranch(code[^2]);
         int body = jump || branch ? code.Length - 2 : code.Length;
         for (; count < body; count++, pc += 4)
         {
@@ -281,33 +355,38 @@ public sealed unsafe class EeJit
         else if (branch)
         {
             uint instr = code[^2];
-            uint op = instr >> 26;
             uint delayInstr = code[^1];
-            int rs = (int)((instr >> 21) & 0x1F);
-            int rt = (int)((instr >> 16) & 0x1F);
-
-            LocalBuilder takenLocal = il.DeclareLocal(typeof(bool));
-            EmitLoadGprU64(il, rs);
-            EmitLoadGprU64(il, rt);
-            il.Emit(OpCodes.Ceq);
-            if (op == 0x05)
-            {
-                il.Emit(OpCodes.Ldc_I4_0);
-                il.Emit(OpCodes.Ceq);
-            }
+            int iterInstrs = count + 2;
+            var takenLocal = il.DeclareLocal(typeof(int));
+            bool likely = EmitBranchTest(il, instr);
             il.Emit(OpCodes.Stloc, takenLocal);
 
-            EmitInstruction(il, delayInstr, addrLocal, pageLocal);
-            int iterInstrs = count + 2;
+            if ((instr >> 26) == 1 && (instr & (16u << 16)) != 0)
+            {
+                // REGIMM link writes $ra even on fallthrough, after reading rs.
+                EmitStoreGprAddress(il, 31);
+                il.Emit(OpCodes.Ldc_I4, (int)(pc + 8));
+                il.Emit(OpCodes.Conv_I8);
+                il.Emit(OpCodes.Stind_I8);
+            }
 
+            Label notTakenLabel = il.DefineLabel();
+            if (likely)
+            {
+                il.Emit(OpCodes.Ldloc, takenLocal);
+                il.Emit(OpCodes.Brfalse, notTakenLabel);
+            }
+            EmitInstruction(il, delayInstr, addrLocal, pageLocal);
             il.Emit(OpCodes.Ldloc, executedLocal);
             il.Emit(OpCodes.Ldc_I4, iterInstrs);
             il.Emit(OpCodes.Add);
             il.Emit(OpCodes.Stloc, executedLocal);
 
-            Label notTakenLabel = il.DefineLabel();
-            il.Emit(OpCodes.Ldloc, takenLocal);
-            il.Emit(OpCodes.Brfalse, notTakenLabel);
+            if (!likely)
+            {
+                il.Emit(OpCodes.Ldloc, takenLocal);
+                il.Emit(OpCodes.Brfalse, notTakenLabel);
+            }
             EmitFieldAddr(il, BranchTargetOffset);
             uint target = unchecked(pc + 4 + (uint)((short)instr * 4));
             il.Emit(OpCodes.Ldc_I4, (int)target);
@@ -328,6 +407,14 @@ public sealed unsafe class EeJit
             il.Emit(OpCodes.Br, exitLabel);
 
             il.MarkLabel(notTakenLabel);
+            if (likely)
+            {
+                // The annulled delay slot consumes no instruction budget.
+                il.Emit(OpCodes.Ldloc, executedLocal);
+                il.Emit(OpCodes.Ldc_I4, iterInstrs - 1);
+                il.Emit(OpCodes.Add);
+                il.Emit(OpCodes.Stloc, executedLocal);
+            }
             EmitSetPcAndCounters(il, pc + 8, executedLocal);
         }
         else
