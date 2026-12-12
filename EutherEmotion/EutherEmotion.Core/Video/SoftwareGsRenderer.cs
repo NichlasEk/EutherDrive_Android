@@ -1143,6 +1143,36 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
             (byte)Math.Min(255, (byte)(dst >> 16) + (byte)(contribution >> 16)), (byte)(dst >> 24));
     }
 
+    // Project eight consecutive pixels in parallel. Keep the same order of
+    // products, sums and division as the single-pixel STQ calculation.
+    private static void ProjectRow(in Vertex a, in Vertex b, in Vertex c, int e0, int e1, int e2,
+        int dx0, int dx1, int dx2, float area, int tw, int th, Span<int> coords)
+    {
+        var lanes = Vector256.Create(0, 1, 2, 3, 4, 5, 6, 7);
+        var w0 = Vector256.Create(e0) + lanes * dx0;
+        var w1 = Vector256.Create(e1) + lanes * dx1;
+        var w2 = Vector256.Create(e2) + lanes * dx2;
+        for (int i = 0; i < coords.Length; i += 8)
+        {
+            var f0 = Vector256.ConvertToSingle(w0);
+            var f1 = Vector256.ConvertToSingle(w1);
+            var f2 = Vector256.ConvertToSingle(w2);
+            var s = f0 * a.S + f1 * b.S + f2 * c.S;
+            var t = f0 * a.T + f1 * b.T + f2 * c.T;
+            var q = f0 * a.Q + f1 * b.Q + f2 * c.Q;
+            q = Vector256.ConditionalSelect(Vector256.Equals(q, Vector256<float>.Zero), Vector256.Create(area), q);
+            var u = Vector256.ConvertToInt32(s / q * tw);
+            var v = Vector256.ConvertToInt32(t / q * th);
+            u = Vector256.Min(Vector256.Max(u, Vector256<int>.Zero), Vector256.Create(tw - 1));
+            v = Vector256.Min(Vector256.Max(v, Vector256<int>.Zero), Vector256.Create(th - 1));
+            // Texture dimensions are capped at 1024, so both fit in one word.
+            (u | (v << 16)).CopyTo(coords[i..]);
+            w0 += Vector256.Create(dx0 * 8);
+            w1 += Vector256.Create(dx1 * 8);
+            w2 += Vector256.Create(dx2 * 8);
+        }
+    }
+
     // Perspective-correct indexed textures with writable or read-only Z16
     // GEQUAL. Alpha failure is KEEP, so a failed depth test can reject the
     // pixel before any texture read. Delay writes until after sampling
@@ -1179,6 +1209,13 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         ulong dr = unchecked((ulong)(dx0 * a.R + dx1 * b.R + dx2 * c.R) * reciprocal);
         ulong dg = unchecked((ulong)(dx0 * a.G + dx1 * b.G + dx2 * c.G) * reciprocal);
         ulong db = unchecked((ulong)(dx0 * a.B + dx1 * b.B + dx2 * c.B) * reciprocal);
+        int start = x, length = end - x + 1;
+        // SCISSOR limits the scratch space to 8 KiB. Round up for the final
+        // vector, but sample only covered pixels in the original VRAM order.
+        int padded = Vector256.IsHardwareAccelerated && length >= 16 ? (length + 7) & ~7 : 0;
+        Span<int> projected = stackalloc int[padded];
+        if (!projected.IsEmpty)
+            ProjectRow(a, b, c, e0, e1, e2, dx0, dx1, dx2, area, tw, th, projected);
         var dimensions = Vector128.Create((float)tw, th, 0f, 0f);
         var maximum = Vector128.Create(tw - 1, th - 1, 0, 0);
         bool flatDepth = a.Z == b.Z && b.Z == c.Z;
@@ -1193,12 +1230,23 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
             ushort depth = flatDepth ? (ushort)c.Z : (ushort)(depthScale != 0 ? Math.BigMul(z, depthScale, out _) : z / (ulong)area);
             if (depth < depths[zi]) continue;
 
-            var stq = stq0 * e0 + stq1 * e1 + stq2 * e2;
-            float q = stq.GetElement(2);
-            var uv = stq / (q == 0 ? area : q);
-            var coord = Vector128.ConvertToInt32(uv * dimensions);
-            coord = Vector128.Min(Vector128.Max(coord, Vector128<int>.Zero), maximum);
-            int u = coord.GetElement(0), v = coord.GetElement(1);
+            int u, v;
+            if (!projected.IsEmpty)
+            {
+                int uv = projected[x - start];
+                u = uv & 0xFFFF;
+                v = uv >>> 16;
+            }
+            else
+            {
+                var stq = stq0 * e0 + stq1 * e1 + stq2 * e2;
+                float q = stq.GetElement(2);
+                var uv = stq / (q == 0 ? area : q);
+                var coord = Vector128.ConvertToInt32(uv * dimensions);
+                coord = Vector128.Min(Vector128.Max(coord, Vector128<int>.Zero), maximum);
+                u = coord.GetElement(0);
+                v = coord.GetElement(1);
+            }
             int idx = four ? ReadVramPixel4(texBase, stride, u, v) : ReadVramPixel8(texBase, stride, u, v);
             if (!shaded.IsEmpty)
             {

@@ -594,6 +594,44 @@ internal static unsafe class Program
         }
     }
 
+    private static void TestIndexedProjection()
+    {
+        // Keep both renderers synchronous to exercise CPU projection even
+        // when the OpenCL backend is enabled.
+        using var fast = new Core.Video.SoftwareGsRenderer();
+        using var reference = new Core.Video.SoftwareGsRenderer();
+        foreach (ulong psm in new ulong[] { 0x13, 0x14 })
+        foreach (int length in new[] { 15, 16, 17, 127, 257, 2048 })
+        {
+            foreach (var gs in new[] { fast, reference })
+            {
+                gs.Reset();
+                new Random(2026).NextBytes(gs.Vram[0x300000..]);
+                int left = length == 2048 ? 0 : 11;
+                gs.WriteInternalRegister(0x40, (uint)left | ((ulong)(left + length - 1) << 16) | (31ul << 48));
+                gs.WriteInternalRegister(0x4C, (0xFF000000ul << 32) | (32ul << 16));
+                gs.WriteInternalRegister(0x4E, 256 | (10ul << 24));
+                gs.WriteInternalRegister(0x47, gs == fast ? 0x5000Dul : 0x5000Ful);
+                // 512 x 256 with a wider pitch to cross page rows in both layouts.
+                gs.WriteInternalRegister(6, 0x3000ul | (10ul << 14) | (psm << 20) |
+                    (9ul << 26) | (8ul << 30) | (1ul << 34) | (0x3800ul << 37) | (1ul << 61));
+                gs.WriteInternalRegister(0, 0x1B);
+                void Vertex(int x, int y, float s, float t, float q)
+                {
+                    gs.WriteInternalRegister(2, BitConverter.SingleToUInt32Bits(s) |
+                        ((ulong)BitConverter.SingleToUInt32Bits(t) << 32));
+                    gs.WriteInternalRegister(1, 0x80808080u | ((ulong)BitConverter.SingleToUInt32Bits(q) << 32));
+                    gs.WriteInternalRegister(5, (uint)((x << 4) | (y << 20)) | (0xFFFFul << 32));
+                }
+                Vertex(left, 0, -0.125f, 0, 1);
+                Vertex(left + length, 0, 1.25f, 0, 0.75f);
+                Vertex(left, 32, 0, 1, 1);
+            }
+            Assert(fast.Vram[..0x100000].ContainsAnyExcept((byte)0), "Triangle wrote pixels");
+            Assert(fast.Vram.SequenceEqual(reference.Vram), $"Projection PSM {psm:X} width {length}");
+        }
+    }
+
     private static void TestIndexedSpans()
     {
         using var fast = new Core.Video.SoftwareGsRenderer(threaded: true);
@@ -1300,6 +1338,7 @@ internal static unsafe class Program
         Run("GS GPU surface reuse and direct VRAM writes", TestGpuSurfaceReuse);
         Run("GS read-only depth and additive indexed shading", TestPaletteDepth);
         Run("GS indexed rows cross VRAM boundary", TestIndexedRowWrap);
+        Run("GS projected rows across indexed texture pages", TestIndexedProjection);
         Run("GS indexed spans match general rasterizer", TestIndexedSpans);
         Run("GS source alpha matches channel arithmetic", TestGsBlend);
         Run("GS aligned block fills match individual pixels", TestGsBlockFill);

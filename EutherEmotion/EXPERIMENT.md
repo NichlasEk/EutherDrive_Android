@@ -1288,3 +1288,64 @@ kontrollerar både färg och djup över VRAM-gränsen för Z16 och Z16S mot
 den generella pixelrutinen. PS2-lösningen byggde utan varningar eller fel.
 UI-bygget hade 504 varningar och noll fel. Kärnfilen i UI matchade
 spelprovet med SHA-256. Android och öppet fönster ingick inte.
+
+## 2026-12-12 – Åtta perspektivprojektioner samtidigt
+
+I mjukvaru-GS för PSMT4 och PSMT8 med Z16 eller Z16S beräknas nu
+texturkoordinater för åtta pixlar per vektor när raden har minst 16 täckta
+pixlar och värden har hårdvarustöd för Vector256. Kortare rader och
+maskiner utan detta stöd fortsätter på den tidigare kodvägen. Varje
+vikt summeras i samma ordning som tidigare och Q lika med noll använder
+triangelns area. Den sista vektorns extra koordinater ignoreras. Själva
+texturläsningen ligger kvar efter djuptestet, i pixelordning, så att
+överlappande ytor kan se föregående skrivningar. Raden använder högst
+8 KiB tillfälligt stackutrymme.
+
+### Grafikspår utan OpenCL
+
+Samma 70 bildrutor från 3 701 till 3 770 som i föregående prov med
+3 203 097 registerskrivningar. A är `862363c0`, B beräknar U och V i
+vektorer och C beräknar även textursida och index i vektorer. Den
+seriella mätningen körde två varv per process på logisk CPU 10 med
+`perf stat`. Instruktionerna gäller hela processen inklusive hashning.
+Tiden gäller andra varvet utan hashning. Trådad GS kördes i ordningen
+A, B, C, C, B, A. Båda tiderna för andra varvet redovisas per variant.
+
+| Variant | Seriell GS | Instruktioner, miljarder | Trådad GS |
+| --- | ---: | ---: | ---: |
+| A | 3 167 ms | 63,78 | 1 955 och 1 717 ms |
+| B | 2 647 ms | 60,71 | 1 615 och 1 802 ms |
+| C | 2 522 ms | 59,35 | 1 766 och 1 706 ms |
+
+B hade lägst medeltid med trådad GS och återanvänder texturadresseringen.
+Medeltiden sjönk 6,9 procent från A till B, med märkbar variation mellan
+körningarna. C var snabbast i det seriella provet och behölls enbart som
+experiment. Alla 18 varv gav samma sammanlagda hash av grafikminnet vid
+bildgränserna samt samma slutminne som referensen.
+
+### Gradius V, Ps2Adapter utan fönster med OpenCL på RTX 4090
+
+Körordningen var A, B, A med samma knappsekvens. I första kontrollen
+tog bildrutorna 3 401–3 500 och 3 501–3 600 hela 10,88 och 14,30 s.
+I andra kontrollen tog de 5,01 och 4,75 s. Orsaken till avvikelsen är
+okänd. Båda kontrollerna laddade samma kärnfil enligt SHA-256.
+
+| Version | 3 800 bildrutor | 2 001–2 500 | 3 401–3 700 |
+| --- | ---: | ---: | ---: |
+| Första kontroll A | 133,70 s | 33,5 bilder/s | 9,7 bilder/s |
+| SIMD B | 108,94 s | 34,6 bilder/s | 22,4 bilder/s |
+| Andra kontroll A | 109,53 s | 35,7 bilder/s | 21,9 bilder/s |
+
+B var 0,59 s snabbare totalt än den andra kontrollen. Den skillnaden
+är för liten för en säker slutsats om hela spelet. Samtliga tre körningar
+matchade 38 sparade BGRA-bilder och ljudhasharna för 38 block om 100
+bildrutor. Varje körning hade 1 316 GPU-grupper och 962 144 169 VU1-par
+utan träff på steggränsen.
+
+68 av 68 tester passerade i fem lägen med standardval, krav på GPU,
+AVX och AVX2 avstängda, två processorer utan hårdvaruintrinsics samt
+dold OpenCL-drivrutin. Det nya testet jämför hela VRAM mot den generella
+pixelrutinen med bredderna 15, 16, 17, 127, 257 och 2 048 samt två
+texturformat med extra avstånd mellan sidraderna. PS2-lösningen byggde
+utan varningar eller fel. UI byggde med 504 varningar och noll fel.
+Kärnans SHA-256 matchade spelprovet. Android ingick inte i försöket.
