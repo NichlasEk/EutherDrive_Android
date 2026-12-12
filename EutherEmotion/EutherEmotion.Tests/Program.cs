@@ -797,6 +797,69 @@ internal static unsafe class Program
         }
     }
 
+    private static void TestVuVectorCompiler()
+    {
+        using var compiled = new Ps2System();
+        using var reference = new Ps2System { UseJit = false };
+        const uint code = 0x11008000;
+        uint[] lower =
+        [
+            0x10010005, // IADDIU vi1,vi0,5
+            0x12020809, // ISUBIU vi2,vi1,9
+            0x0B4207FF, // ISW.xz vi2,-1(vi0)
+            0x090307FF, // ILW.x vi3,-1(vi0)
+            0x10000009, // discard write to vi0
+            0x81E4037C, // LQI with vi0 as base
+            0x10050007, // read vi0 after post-increment
+            0x40000000  // End the block with a branch at the step limit
+        ];
+        // Try every upper function and special subfunction separately.
+        // Padding keeps the operation under test in a compilable block.
+        foreach (var system in new[] { compiled, reference })
+        {
+            for (uint slot = 0; slot < 192; slot++)
+            {
+                uint op = slot < 64 ? (3u << 6) | slot
+                    : (((slot - 64) >> 2) << 6) | 0x3Cu | (slot & 3);
+                for (uint i = 0; i < 8; i++)
+                {
+                    uint addr = code + slot * 64 + i * 8;
+                    uint mask = slot % 3 == 0 ? 15u : 10u;
+                    uint upper = i == 0 ? (mask << 21) | (2u << 16) | (1u << 11) | op : 0x2FFu;
+                    system.Bus.Write32(addr, lower[i]);
+                    system.Bus.Write32(addr + 4, upper);
+                }
+            }
+        }
+        for (uint slot = 0; slot < 192; slot++)
+        {
+            foreach (var system in new[] { compiled, reference })
+            {
+                var vu = system.Vu1;
+                for (int n = 0; n < 132; n++)
+                {
+                    vu.Vf[1] = Vector128.Create(-3.125f, 4.75f, -0.5f, 1f);
+                    vu.Vf[2] = Vector128.Create(2f, -2f, 0.125f, 1.75f);
+                    vu.Vf[3] = Vector128.Create(-7f);
+                    vu.Acc = Vector128.Create(0.75f);
+                    vu.Q = 3.25f;
+                    vu.I = -1.5f;
+                    vu.ExecuteMicro(slot * 8, 0, 0, 8);
+                }
+            }
+            var a = compiled.Vu1;
+            var b = reference.Vu1;
+            for (int reg = 0; reg <= 4; reg++)
+                Assert(a.Vf[reg].AsUInt32() == b.Vf[reg].AsUInt32(), $"Upper {slot:X} vf{reg}");
+            Assert(a.Acc.AsUInt32() == b.Acc.AsUInt32(), $"Upper {slot:X} accumulator");
+            AssertEq(a.ClipFlags, b.ClipFlags, "CLIP history");
+            AssertEq(a.Vi[3], (ushort)0xFFFC, "Wrapped integer load");
+            AssertEq(a.Vi[5], (ushort)7, "Zero after LQI");
+        }
+        if (System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeCompiled && BitConverter.IsLittleEndian)
+            AssertEq(compiled.Vu1.BlocksGenerated, 192, "Every function reached compiled execution");
+    }
+
     private static void TestVuCompiler()
     {
         using var compiled = new Ps2System();
@@ -1185,6 +1248,7 @@ internal static unsafe class Program
         Run("GIF PACKED XYZF2 keeps Y independent of Z", TestGifPackedXyzf);
         Run("GIF PACKED 128-bit RGBAQ & XYZ2 unpacking", TestGifPackedMode);
         Run("VIF1 packed vectors, skip, fill and mask", TestVifUnpack);
+        Run("VU1 compiled vector functions and integer transfers", TestVuVectorCompiler);
         Run("VU1 compiled pairs, delay budget and code replacement", TestVuCompiler);
         Run("VU1 wrapped SQ and masked LQ at step limit", TestVuMemoryWrap);
         Run("VU1 all destination masks for VF, ACC and SQ", TestVuMasks);

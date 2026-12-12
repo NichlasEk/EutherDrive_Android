@@ -156,7 +156,8 @@ public sealed partial class SoftwareGsRenderer
             _ram = Buffer(VramSize);
             ushort[] maps = GsLayout.PaletteMaps();
             _maps = Buffer(maps.Length * 2);
-            fixed (ushort* ptr = maps) Upload(_maps, 0, maps.Length * 2, ptr);
+            fixed (ushort* ptr = maps)
+                Check(clEnqueueWriteBuffer(_queue, _maps, 1, 0, (nuint)(maps.Length * 2), ptr, 0, 0, 0));
             _batch = Buffer(Triangles.Length * sizeof(PaletteTriangle));
             _colors = Buffer(256 * sizeof(uint));
             SetBuffer(0, _ram);
@@ -175,8 +176,8 @@ public sealed partial class SoftwareGsRenderer
         private void SetBuffer(uint index, nint buffer) =>
             Check(clSetKernelArg(_kernel, index, (nuint)sizeof(nint), &buffer));
 
-        private void Upload(nint buffer, uint offset, int size, void* src) =>
-            Check(clEnqueueWriteBuffer(_queue, buffer, 1, offset, (nuint)size, src, 0, 0, 0));
+        private void QueueUpload(nint buffer, uint offset, int size, void* src) =>
+            Check(clEnqueueWriteBuffer(_queue, buffer, 0, offset, (nuint)size, src, 0, 0, 0));
 
         public void Draw(byte[] ram, int right, int bottom, PaletteState g, uint[] palette8)
         {
@@ -188,27 +189,37 @@ public sealed partial class SoftwareGsRenderer
             uint fb = g.Fb + (uint)fbSkip, zb = g.Zb + (uint)zSkip;
             bytes -= fbSkip;
             zBytes -= zSkip;
-            if (g.EightBit != 0 || g.WriteDepth != 0)
-                fixed (uint* colors = palette8) Upload(_colors, 0, 256 * sizeof(uint), colors);
             int texBytes = (((g.Th - 1) >> (g.EightBit != 0 ? 6 : 7)) * g.TexStride + ((g.Tw - 1) >> 7) + 1) * 8192;
-            fixed (byte* src = ram)
-            {
-                Upload(_ram, fb, bytes, src + fb);
-                Upload(_ram, zb, zBytes, src + zb);
-                Upload(_ram, g.Tex, texBytes, src + g.Tex);
-            }
-            fixed (PaletteTriangle* batch = Triangles) Upload(_batch, 0, g.Count * sizeof(PaletteTriangle), batch);
             Check(clSetKernelArg(_kernel, 3, (nuint)sizeof(PaletteState), &g));
             nuint* size = stackalloc nuint[2] { (nuint)(right + 1), (nuint)(bottom - g.Top + 1) };
-            Check(clEnqueueNDRangeKernel(_queue, _kernel, 2, null, size, null, 0, 0, 0));
-            // Commit both disjoint surfaces together. CPU fallback must start
-            // from pristine VRAM even when the second read fails.
-            fixed (byte* dst = _result)
+
+            // This in-order queue needs only one host wait, on the last read.
+            // Keep every managed pointer pinned until all commands have finished.
+            fixed (byte* src = ram, dst = _result)
+            fixed (uint* colors = palette8)
+            fixed (PaletteTriangle* batch = Triangles)
             {
-                Check(clEnqueueReadBuffer(_queue, _ram, 1, fb, (nuint)bytes, dst, 0, 0, 0));
-                if (g.WriteDepth != 0)
-                    Check(clEnqueueReadBuffer(_queue, _ram, 1, zb, (nuint)zBytes, dst + bytes, 0, 0, 0));
+                try
+                {
+                    if (g.EightBit != 0 || g.WriteDepth != 0)
+                        QueueUpload(_colors, 0, 256 * sizeof(uint), colors);
+                    QueueUpload(_ram, fb, bytes, src + fb);
+                    QueueUpload(_ram, zb, zBytes, src + zb);
+                    QueueUpload(_ram, g.Tex, texBytes, src + g.Tex);
+                    QueueUpload(_batch, 0, g.Count * sizeof(PaletteTriangle), batch);
+                    Check(clEnqueueNDRangeKernel(_queue, _kernel, 2, null, size, null, 0, 0, 0));
+                    if (g.WriteDepth != 0)
+                        Check(clEnqueueReadBuffer(_queue, _ram, 0, zb, (nuint)zBytes, dst + bytes, 0, 0, 0));
+                    Check(clEnqueueReadBuffer(_queue, _ram, 1, fb, (nuint)bytes, dst, 0, 0, 0));
+                }
+                catch
+                {
+                    // A failed enqueue can leave earlier transfers in flight.
+                    Check(clFinish(_queue));
+                    throw;
+                }
             }
+            // Publish both surfaces together so CPU fallback sees pristine VRAM.
             _result.AsSpan(0, bytes).CopyTo(ram.AsSpan((int)fb));
             if (g.WriteDepth != 0)
                 _result.AsSpan(bytes, zBytes).CopyTo(ram.AsSpan((int)zb));
@@ -236,6 +247,7 @@ public sealed partial class SoftwareGsRenderer
         [DllImport(Cl)] private static extern nint clCreateKernel(nint program, string name, out int err);
         [DllImport(Cl)] private static extern nint clCreateBuffer(nint context, ulong flags, nuint size, nint host, out int err);
         [DllImport(Cl)] private static extern int clSetKernelArg(nint kernel, uint index, nuint size, void* value);
+        [DllImport(Cl)] private static extern int clFinish(nint queue);
         [DllImport(Cl)] private static extern int clEnqueueWriteBuffer(nint queue, nint buffer, uint block, nuint offset, nuint size, void* src, uint n, nint events, nint result);
         [DllImport(Cl)] private static extern int clEnqueueReadBuffer(nint queue, nint buffer, uint block, nuint offset, nuint size, void* dst, uint n, nint events, nint result);
         [DllImport(Cl)] private static extern int clEnqueueNDRangeKernel(nint queue, nint kernel, uint dims, nuint* offset, nuint* size, nuint* local, uint n, nint events, nint result);

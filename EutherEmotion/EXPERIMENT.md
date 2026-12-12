@@ -1095,3 +1095,77 @@ PS2-lösningen byggde utan varningar eller fel. Slutligt inkrementellt
 UI-bygge hade noll fel och en NU1902-varning för SharpCompress 0.36.0.
 SHA-256 för PS2-kärnan i UI matchade slutprovet. Ingen ny körning i
 öppet fönster eller på Android ingår.
+
+## 2026-12-12 – Direkt SIMD-kod för VU1 och köade OpenCL-överföringar
+
+I VU1-provet med 256 instruktionspar visade .NET:s maskinkodsutskrift
+211 anrop till ExecuteUpper och 63 till ExecuteLower i de åtta genererade
+blocken från ce2c3417. Ett första försök att få värdens JIT att infoga
+hela instruktionsvalet i blocket ökade antalet anrop till andra hjälpfunktioner
+och försämrade provtiden. Det försöket togs bort.
+
+Nu väljer kompilatorn vektoroperation, register och komponent när den
+bygger blocket. Den skickar separata multiplikationer och additioner till
+.NET för att bevara avrundningen. Konvertering och CLIP delar kod med
+tolken. ILW, ISW, IADDIU och ISUBIU använder en mindre gemensam funktion.
+VI0 återställs efter första paret, sedan när heltalsregistret kan ha ändrats.
+
+Samma åtta block saknade anrop tillbaka till Vu1Unit i den nya
+maskinkodsutskriften på x64. Det syntetiska provet med 25,6 miljoner par
+per omgång gick från cirka 270 till 105 ms i median av tre varma omgångar.
+Ett nytt test jämför 64 funktionsfält och 128 specialkoder med tolken,
+inklusive reservvägen för okända operationer. Testet kontrollerar även
+heltalsöverföring vid minnesgränsen och VI0 efter adressökning.
+
+OpenCL använder en ordnad kommandokö. Uppladdning av färger, bildyta,
+djup, textur och trianglar samt eventuell återläsning av djup köas utan
+blockering. GS-tråden väntar vid den sista läsningen av bildytan. Alla
+minnesadresser hålls fasta under hela gruppen. Vid fel töms kön innan
+minnet frigörs för flytt och CPU:n tar över med oförändrat VRAM.
+
+### Gradius V, kontroll och ändringar var för sig
+
+Samma inmatning via Ps2Adapter under 3 800 bildrutor på Linux x64 med
+RTX 4090 och OpenCL. En körning per version, utan öppet fönster.
+
+| Version | Bildruta 2 001–2 500 | Bildruta 3 401–3 700 | Totalt |
+| --- | ---: | ---: | ---: |
+| ce2c3417 | 14,86 s (33,6/s) | 13,91 s (21,6/s) | 108,60 s |
+| Direkt SIMD-kod | 14,42 s (34,7/s) | 14,42 s (20,8/s) | 108,90 s |
+| Direkt SIMD-kod och köade överföringar | 13,58 s (36,8/s) | 14,13 s (21,2/s) | 106,73 s |
+
+Alla tre körningar matchade 38 tidigare BGRA-stickprov bytevis, SHA-256
+för samtliga ljudintervall och räknarna för XGKICK. De körde 836 911 209
+av 962 144 169 par i 57 kompilerade block, utan träff på steggränsen.
+Antalet GPU-grupper var 1 316 i alla tre fallen. Skillnaden i totaltid
+är liten jämfört med vinsten i det syntetiska VU1-provet.
+
+I ordningen gammal, ny, ny, gammal med tre omgångar per process tog det
+sena GS-spåret i median 2 079 ms före och 2 111 ms efter ändringen för de
+fyra varma omgångarna per version. Samtliga tolv omgångar gav samma
+SHA-256 för hela VRAM över 70 bildrutor och samma slutminne.
+
+Ett separat instrumenterat bygge växlade mellan blockerande och köade
+överföringar i samma ordning. Medianer i µs för 140 varma grupper per
+kombination. Tiden börjar vid första uppladdningen och slutar vid sista
+återläsningen. Den sista kolumnen beräknas per grupp före medianen.
+
+| Yta och köläge | Uppladdningsanrop | Starta beräkning och läsa tillbaka | Totalt |
+| --- | ---: | ---: | ---: |
+| PSMT4 blockerande | 635 | 471 | 1 105 |
+| PSMT4 köat | 120 | 981 | 1 099 |
+| PSMT8 blockerande | 572 | 420 | 1 001 |
+| PSMT8 köat | 113 | 884 | 1 003 |
+
+Alla åtta instrumenterade prov behöll samma grafikminne. Antalet explicita
+väntetillfällen minskade till ett per grupp. Den sammanlagda väntan
+flyttade i huvudsak till återläsningen. De två serierna med grafikprov
+visar ingen säker tidsvinst. För fortsatt arbete är det värt att undersöka
+vilka ytor som kan ligga kvar på grafikkortet mellan ritgrupper.
+
+Menyspåret och det tidiga banspåret matchade också tidigare VRAM-kontroller.
+64 av 64 tester passerade i fyra lägen med standardval, krav på GPU,
+två processorer utan SIMD samt dold OpenCL-drivrutin. PS2-lösningen byggde
+utan varningar eller fel. UI-bygget hade 504 varningar och noll fel.
+PS2-kärnans SHA-256 i UI matchade slutprovet. Ingen ny mätning i öppet
+fönster eller på Android ingår.

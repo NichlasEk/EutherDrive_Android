@@ -225,27 +225,12 @@ public sealed unsafe partial class Vu1Unit
                 {
                     case >= 0x10 and <= 0x17:
                     {
-                        int fractionalBits = (op2 & 3) switch { 0 => 0, 1 => 4, 2 => 12, _ => 15 };
-                        float scale = 1 << fractionalBits;
-                        if (op2 < 0x14)
-                            WriteVf(ft, Vector128.ConvertToSingle(s.AsInt32()) / scale, dest);
-                        else
-                        {
-                            var scaled = s * scale;
-                            var result = Vector128.ConvertToInt32(scaled);
-                            var overflow = Vector128.GreaterThanOrEqual(scaled, Vector128.Create(2147483648f));
-                            WriteVf(ft, Vector128.ConditionalSelect(overflow.AsInt32(), Vector128.Create(int.MaxValue), result).AsSingle(), dest);
-                        }
+                        ConvertVector(op2, s, ft, dest);
                         break;
                     }
                     case 0x1F: // CLIPw shifts in the six plane tests for this vertex.
                     {
-                        float w = MathF.Abs(t.GetElement(3));
-                        var bounds = Vector128.Create(w);
-                        uint positive = Vector128.GreaterThan(s, bounds).ExtractMostSignificantBits() & 7;
-                        uint negative = Vector128.LessThan(s, -bounds).ExtractMostSignificantBits() & 7;
-                        uint flags = ClipBits[(int)positive] | ((uint)ClipBits[(int)negative] << 1);
-                        ClipFlags = ((ClipFlags << 6) | flags) & 0xFFFFFF;
+                        Clip(s, t);
                         break;
                     }
                     case 0x18: WriteAcc(s * Vector128.Create(t.GetElement(0)), dest); break; // MULAx
@@ -264,6 +249,33 @@ public sealed unsafe partial class Vu1Unit
                 break;
             }
         }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void ConvertVector(uint op2, Vector128<float> s, int ft, uint dest)
+    {
+        int fractionalBits = (op2 & 3) switch { 0 => 0, 1 => 4, 2 => 12, _ => 15 };
+        float scale = 1 << fractionalBits;
+        if (op2 < 0x14)
+            WriteVf(ft, Vector128.ConvertToSingle(s.AsInt32()) / scale, dest);
+        else
+        {
+            var scaled = s * scale;
+            var result = Vector128.ConvertToInt32(scaled);
+            var overflow = Vector128.GreaterThanOrEqual(scaled, Vector128.Create(2147483648f));
+            WriteVf(ft, Vector128.ConditionalSelect(overflow.AsInt32(), Vector128.Create(int.MaxValue), result).AsSingle(), dest);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void Clip(Vector128<float> s, Vector128<float> t)
+    {
+        float w = MathF.Abs(t.GetElement(3));
+        var bounds = Vector128.Create(w);
+        uint positive = Vector128.GreaterThan(s, bounds).ExtractMostSignificantBits() & 7;
+        uint negative = Vector128.LessThan(s, -bounds).ExtractMostSignificantBits() & 7;
+        uint flags = ClipBits[(int)positive] | ((uint)ClipBits[(int)negative] << 1);
+        ClipFlags = ((ClipFlags << 6) | flags) & 0xFFFFFF;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -297,6 +309,29 @@ public sealed unsafe partial class Vu1Unit
         Vi[index]++;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void ExecuteInteger(uint lower)
+    {
+        int ft = (int)(lower >> 16) & 15;
+        int fs = (int)(lower >> 11) & 15;
+        uint dest = (lower >> 21) & 15;
+        int imm = (int)(lower & 0x7FF);
+        uint op = lower >> 25;
+        if (op is 8 or 9) // IADDIU, ISUBIU
+        {
+            imm |= (int)dest << 11;
+            Vi[ft] = (ushort)(Vi[fs] + (op == 8 ? imm : -imm));
+            return;
+        }
+        int addr = (Vi[fs] + SignExtend11(imm)) & 1023;
+        uint* words = (uint*)(_dataMem + addr * 16);
+        if (op == 4) // ILW
+            Vi[ft] = (ushort)words[DestToLane(dest)];
+        else // ISW
+            for (int lane = 0; lane < 4; lane++)
+                if ((dest & (8u >> lane)) != 0) words[lane] = Vi[ft];
+    }
+
     private uint ExecuteLower(uint lower, uint nextPc)
     {
         uint op = lower >> 25;
@@ -308,33 +343,9 @@ public sealed unsafe partial class Vu1Unit
 
         switch (op)
         {
-            case 0x04: // ILW
-            {
-                uint addr = (uint)((Vi[fs & 15] + imm11) * 16) & 0x3FF0u;
-                int lane = DestToLane(dest);
-                Vi[ft & 15] = (ushort)*(uint*)(_dataMem + addr + lane * 4);
+            case 4 or 5 or 8 or 9:
+                ExecuteInteger(lower);
                 break;
-            }
-            case 0x05: // ISW
-            {
-                uint addr = (uint)((Vi[fs & 15] + imm11) * 16) & 0x3FF0u;
-                for (int lane = 0; lane < 4; lane++)
-                    if ((dest & (8u >> lane)) != 0)
-                        *(uint*)(_dataMem + addr + lane * 4) = Vi[ft & 15];
-                break;
-            }
-            case 0x08: // IADDIU
-            {
-                ushort imm15 = (ushort)((lower & 0x7FFu) | (((lower >> 21) & 0xFu) << 11));
-                Vi[ft & 15] = (ushort)(Vi[fs & 15] + imm15);
-                break;
-            }
-            case 0x09: // ISUBIU
-            {
-                ushort imm15 = (ushort)((lower & 0x7FFu) | (((lower >> 21) & 0xFu) << 11));
-                Vi[ft & 15] = (ushort)(Vi[fs & 15] - imm15);
-                break;
-            }
             case 0x10: // FCEQ
                 Vi[1] = (ushort)(ClipFlags == (lower & 0xFFFFFF) ? 1 : 0);
                 break;

@@ -1,4 +1,6 @@
 using System.Reflection.Emit;
+using System.Runtime.Intrinsics;
+using Vec = System.Runtime.Intrinsics.Vector128<float>;
 using System.Runtime.CompilerServices;
 
 namespace EutherEmotion.Core.Cpu;
@@ -76,31 +78,120 @@ public sealed unsafe partial class Vu1Unit
             il.Emit(OpCodes.Ldc_I4, (int)word);
             il.Emit(OpCodes.Call, operation.Method);
         }
-        bool branch = false;
+        bool first = true, branch = false;
         foreach (ulong pair in code)
         {
             uint lower = (uint)pair, upper = (uint)(pair >> 32);
             pc = (pc + 8) & 0x3FF8;
-            if ((upper & 0x7FF) != 0x2FF) Emit(ExecuteUpper, upper);
+            if ((upper & 0x7FF) != 0x2FF && !EmitVector(il, upper)) Emit(ExecuteUpper, upper);
+            // After the first pair VI0 can only change on an integer write
+            // or an address increment. Unknown lower operations always reset it.
+            bool clearZero = first;
+            first = false;
             if ((upper & 0x80000000) != 0) Emit(SetImmediate, lower);
             else if (lower < 0x04000000) Emit(ExecuteQuad, lower);
-            else if ((lower & 0xFE0007FE) == 0x8000037C) Emit(ExecuteIncrement, lower);
+            else if ((lower >> 25) is 4 or 5 or 8 or 9)
+            {
+                Emit(ExecuteInteger, lower);
+                clearZero |= (lower & 0xF0000) == 0;
+            }
+            else if ((lower & 0xFE0007FE) == 0x8000037C)
+            {
+                Emit(ExecuteIncrement, lower);
+                clearZero |= ((lower >> ((lower & 1) == 0 ? 11 : 16)) & 15) == 0;
+            }
             else if (lower != 0x8000033C)
             {
                 il.Emit(OpCodes.Ldarg_0);
                 il.Emit(OpCodes.Ldc_I4, (int)lower);
                 il.Emit(OpCodes.Ldc_I4, (int)pc);
                 il.Emit(OpCodes.Call, ((Func<uint, uint, uint>)ExecuteLower).Method);
+                clearZero = true;
                 branch = (lower >> 25) is >= 0x20 and <= 0x2F;
                 if (!branch) il.Emit(OpCodes.Pop);
             }
-            il.Emit(OpCodes.Ldarg_0);
-            il.Emit(OpCodes.Call, ((Action)ClearZero).Method);
+            if (clearZero)
+            {
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Call, ((Action)ClearZero).Method);
+            }
         }
         // A final branch leaves its target on the stack. Its delay pair
         // is dispatched by the caller with the remaining step budget.
         if (!branch) il.Emit(OpCodes.Ldc_I4_M1);
         il.Emit(OpCodes.Ret);
         return new MicroBlock(code, method.CreateDelegate<Func<Vu1Unit, uint>>());
+    }
+
+    // Emit only the selected SIMD expression. Inlining the interpreter's
+    // entire opcode switch exhausts the host inlining budget in long blocks.
+    private bool EmitVector(ILGenerator il, uint upper)
+    {
+        int fs = (int)(upper >> 11) & 31, ft = (int)(upper >> 16) & 31;
+        int fd = (int)(upper >> 6) & 31, mask = (int)(upper >> 21) & 15;
+        int op = (int)upper & 63;
+        bool acc = op >= 0x3C;
+        if (acc) op = ((int)(upper >> 4) & 0x7C) | (op & 3);
+
+        void Load(string field)
+        {
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldfld, typeof(Vu1Unit).GetField(field)!);
+        }
+        void Register(int index)
+        {
+            Load(nameof(Vf));
+            il.Emit(OpCodes.Ldc_I4, index);
+            il.Emit(OpCodes.Ldelem, typeof(Vec));
+        }
+        if (acc && op == 0x1F)
+        {
+            il.Emit(OpCodes.Ldarg_0);
+            Register(fs);
+            Register(ft);
+            il.Emit(OpCodes.Call, ((Action<Vec, Vec>)Clip).Method);
+            return true;
+        }
+        if (acc && op is >= 0x10 and <= 0x17)
+        {
+            il.Emit(OpCodes.Ldarg_0);
+            il.Emit(OpCodes.Ldc_I4, op);
+            Register(fs);
+            il.Emit(OpCodes.Ldc_I4, ft);
+            il.Emit(OpCodes.Ldc_I4, mask);
+            il.Emit(OpCodes.Call, ((Action<uint, Vec, int, uint>)ConvertVector).Method);
+            return true;
+        }
+        if (acc && op is not (<= 11 or >= 0x18 and <= 0x1B or 0x28 or 0x2A)) return false;
+        Func<Vec, Vec, Vec>? operation = op switch
+        {
+            <= 3 or 0x20 or 0x22 or 0x28 => Vector128.Add,
+            <= 7 or 0x2C => Vector128.Subtract,
+            <= 11 or >= 0x18 and <= 0x1C or 0x1E or 0x29 or 0x2A => Vector128.Multiply,
+            >= 0x10 and <= 0x13 or 0x1D or 0x2B => Vector128.Max,
+            >= 0x14 and <= 0x17 or 0x1F or 0x2F => Vector128.Min,
+            _ => null
+        };
+        if (operation == null) return false;
+        if (!acc && fd == 0) return true;
+        bool multiplyAdd = op is >= 8 and <= 11 or 0x29;
+        il.Emit(OpCodes.Ldarg_0);
+        if (!acc) il.Emit(OpCodes.Ldc_I4, fd);
+        if (multiplyAdd) Load(nameof(Acc));
+        Register(fs);
+        if (op < 0x1C)
+        {
+            Register(ft);
+            il.Emit(OpCodes.Ldc_I4, op & 3);
+            il.Emit(OpCodes.Call, ((Func<Vec, int, float>)Vector128.GetElement).Method);
+        }
+        else if (op < 0x28) Load(op is 0x1C or 0x20 ? nameof(Q) : nameof(I));
+        else Register(ft);
+        if (op < 0x28) il.Emit(OpCodes.Call, ((Func<float, Vec>)Vector128.Create).Method);
+        il.Emit(OpCodes.Call, operation.Method);
+        if (multiplyAdd) il.Emit(OpCodes.Call, ((Func<Vec, Vec, Vec>)Vector128.Add).Method);
+        il.Emit(OpCodes.Ldc_I4, mask);
+        il.Emit(OpCodes.Call, acc ? ((Action<Vec, uint>)WriteAcc).Method : ((Action<int, Vec, uint>)WriteVf).Method);
+        return true;
     }
 }
