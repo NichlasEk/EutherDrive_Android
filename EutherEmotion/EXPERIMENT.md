@@ -1889,3 +1889,26 @@ och mellan VU1-tolk och JIT. Huvudmenyn verifierades i öppet UI.
 Inget speltest efter menyn. Release gav 81 godkända tester med och utan
 hårdvaruintrinsics.
 Gradius V matchade tidigare bildbuffertar vid 300, 400 och 500.
+
+## 2026-12-12 – God of War II, kopiering och rensning av bildytor
+
+För bildrutorna 299 och 300 sparades GS-kommandon och grafikminne
+lokalt. Uppspelningen av 550 084 registerskrivningar gav exakt samma
+4 MiB grafikminne som den ordinarie körningen. Profileringen visade
+att många rektanglar med aktiverad blandning kopierar källfärgen
+oförändrad. Renderaren känner nu igen dessa fall, återanvänder
+kolumnadresser vid RGB-kopiering och rensar hela block även för Z24
+och Z32 när ytornas sidor är separata. En extra variant för UV och
+alfakanalen gav ingen tydlig ytterligare vinst och togs bort.
+
+I adapterprovet tog 31 menybilder (270–300) i snitt 197 ms per bild
+mot tidigare 314 ms. En andra körning med optimeringen gav 206 ms.
+Arbetsbelastningen på värddatorn varierade. Bildbuffertarna matchade
+vid 270, 280, 290 och 300. Gradius V matchade vid 300, 400 och 500.
+83 tester passerade med och utan hårdvaruintrinsics. Huvudmenyn
+verifierades i UI. Hastighet under spel återstår att mäta.
+
+Vid växelvis uppspelning av samma två bilder (gammal, ny, gammal,
+ny) sjönk mediantiden för bildparet från 711 till 396,5 ms. Varje
+omgång hade två uppvärmningar och sex mätningar. Alla 32 uppspelningar
+matchade grafikminnet byte för byte.

@@ -397,7 +397,7 @@ internal static unsafe class Program
     {
         using var blocks = new Core.Video.SoftwareGsRenderer();
         using var scalar = new Core.Video.SoftwareGsRenderer();
-        foreach (var (format, page) in new[] { (2, 8), (10, 8), (10, 0), (2, 511) })
+        foreach (var (format, page) in new[] { (0, 8), (1, 8), (1, 0), (1, 511), (2, 8), (10, 8), (10, 0), (2, 511) })
         {
             foreach (var gs in new[] { blocks, scalar })
             {
@@ -412,6 +412,69 @@ internal static unsafe class Program
                 gs.WriteInternalRegister(5, (128ul << 4) | (88ul << 20) | (0xCAFEul << 32));
             }
             Assert(blocks.Vram.SequenceEqual(scalar.Vram), $"Depth clear {format} page {page}");
+        }
+    }
+
+    private static void TestBlendedSpriteFills()
+    {
+        using var fast = new Core.Video.SoftwareGsRenderer();
+        using var reference = new Core.Video.SoftwareGsRenderer();
+        foreach (var gs in new[] { fast, reference })
+        {
+            gs.Reset();
+            new Random(231).NextBytes(gs.Vram);
+        }
+        foreach (uint format in new uint[] { 0, 1, 0x31 })
+        foreach (ulong blend in new ulong[] { 0, 0x8000000064, 0x80000000A8, 0x44 })
+        {
+            foreach (var gs in new[] { fast, reference })
+            {
+                gs.WriteInternalRegister(0x4C, (0x12345678ul << 32) | ((ulong)format << 24) | 0x20000);
+                gs.WriteInternalRegister(0x4E, 0x01000010);
+                gs.WriteInternalRegister(0x47, gs == fast ? 0x30000ul : 0x30003ul);
+                gs.WriteInternalRegister(0x42, blend);
+                gs.WriteInternalRegister(0, 0x46);
+                gs.WriteInternalRegister(1, 0x531109FF);
+                gs.WriteInternalRegister(5, (8ul << 4) | (8ul << 20));
+                gs.WriteInternalRegister(5, (112ul << 4) | (80ul << 20) | (0xABCDEFul << 32));
+            }
+            Assert(fast.Vram.SequenceEqual(reference.Vram), $"Blended clear {format:X} {blend:X}");
+        }
+    }
+
+    private static void TestSpriteCopies()
+    {
+        using var fast = new Core.Video.SoftwareGsRenderer();
+        using var reference = new Core.Video.SoftwareGsRenderer();
+        foreach (var gs in new[] { fast, reference })
+        {
+            gs.Reset();
+            new Random(722).NextBytes(gs.Vram);
+        }
+
+        // FB_ONLY on alpha failure and ALWAYS both write just the framebuffer
+        // when Z writes are masked. Force the latter down the scalar path.
+        foreach (uint texture in new uint[] { 0, 1 })
+        foreach (uint source in new uint[] { 0, 0x3FE0, 0x240 })
+        foreach (bool reverse in new[] { false, true })
+        {
+            foreach (var gs in new[] { fast, reference })
+            {
+                gs.WriteInternalRegister(0x4C, (0x00304001ul << 32) | 0x01020000);
+                gs.WriteInternalRegister(0x4E, 1ul << 32);
+                gs.WriteInternalRegister(0x47, gs == fast ? 0x31001ul : 0x30003ul);
+                gs.WriteInternalRegister(0x42, 0x8000000064);
+                gs.WriteInternalRegister(6, source | (2ul << 14) | ((ulong)texture << 20) |
+                    (7ul << 26) | (6ul << 30) | (1ul << 34));
+                gs.WriteInternalRegister(0, 0x156);
+                gs.WriteInternalRegister(1, 0x80808080);
+                const ulong uv = (142ul << 4) | (79ul << 20);
+                gs.WriteInternalRegister(3, reverse ? uv : 0);
+                gs.WriteInternalRegister(5, (3ul << 4) | (5ul << 20));
+                gs.WriteInternalRegister(3, reverse ? 0 : uv);
+                gs.WriteInternalRegister(5, (113ul << 4) | (71ul << 20));
+            }
+            Assert(fast.Vram.SequenceEqual(reference.Vram), "RGB copy, clamping, feedback and wrap");
         }
     }
 
@@ -1616,6 +1679,8 @@ internal static unsafe class Program
         Run("GS full queue blocks and changing triangle blend modes", TestGsQueueBoundary);
         Run("GS parallel bands, order and alias fallback", TestGsBands);
         Run("GS threaded command ordering, IRQ, reset and shutdown", TestGsQueue);
+        Run("GS blended sprite fills", TestBlendedSpriteFills);
+        Run("GS masked RGB sprite copies", TestSpriteCopies);
         Run("GS depth blocks and alias fallback", TestGsDepthBlocks);
         Run("GS solid blend spans match scalar pixels", TestSolidBlendSpans);
         Run("GS indexed tiles match general rasterizer", TestIndexedTiles);
