@@ -2,7 +2,7 @@
 
 **Senast uppdaterad:** 2026-12-12<br>
 **Branch:** `main`  
-**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **55/55** enhetstester gröna.
+**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **57/57** enhetstester gröna.
 
 ---
 
@@ -10,7 +10,7 @@
 
 - **PS2 BIOS (`ps2-0160a-20010427.bin`):** Bootar hela Sony-kerneln, initierar 32 MB RDRAM, TLB/KSEG3, IOP, SIF, SPU2, CDVD och startar `OSDSYS` med **ren, korrekt 4:3-bild live i `EutherDrive.UI`** ("Sony Computer Entertainment" + glödande ljuspunkter med korrekt interlace-scanout och `ALPHA_1/2`-blending).
 - **Gradius V (SLUS_207.12)** visar minneskortsdialogen i 640×448 med EE-tolken. Med skriptad handkontroll går det att passera titelskärmen, huvudmenyn och spelarvalet. Första banan visar nu skeppet, fiender och en rullande bakgrund. Skriptad styrning flyttar skeppet och långtestet når 720 poäng. Spelet går fortfarande långsammare än realtid. Testet använder en ISO med 2048 byte per sektor och amerikansk BIOS 0160a från 2001-04-27. Se [körprotokollet](EXPERIMENT.md) för begränsningar och reproduktion.
-- **Prestanda i Gradius V** med adaptiv JIT och trådad mjukvaru-GS på Linux x64 nådde cirka 71 % av realtid över 12 miljarder instruktioner inklusive uppstart och menyer. Med snabbare palettritning och bildutläsning tog det senaste adapterprovet 75,36 s för 2 500 bildrutor. De sista 500 på första banan tog 20,07 s, cirka 24,9 emulerade bildrutor/s. Se [mätningarna](EXPERIMENT.md).
+- **Prestanda i Gradius V** med adaptiv JIT och trådad mjukvaru-GS på Linux x64 nådde cirka 71 % av realtid över 12 miljarder instruktioner inklusive uppstart och menyer. Efter ändringarna i EE-tolken och JIT tog det senaste adapterprovet 67,71 s för 2 500 bildrutor. De sista 500 på första banan tog 17,32 s, cirka 28,9 emulerade bildrutor/s. Se [mätningarna](EXPERIMENT.md).
 - **EutherDrive-integration:** `Ps2Adapter` är kopplad i `EutherDrive.Core` och `EutherDrive.UI` med stöd för `.elf`, `.iso` (med automatisk BIOS-detektering) och 4 MB PS2 BIOS `.bin`.
 
 ---
@@ -20,7 +20,7 @@
 | Komponent | Status | Nyckelfiler |
 |---|---|---|
 | **EE CPU (R5900 Interpreter)** | Fungerande | `EutherEmotion.Core/Cpu/EeInterpreter.cs`, `EeState.cs` — 32/64-bit MIPS, 128-bit `LQ`/`SQ`, MMI SIMD inklusive QFSRV och PPACB, `MULT`/`MADD`/`MULT1`/`DIV1`/`PLZCW`, COP0 (`TLBWI`/`TLBWR`/`TLBR`/`TLBP`, dedikerad Interrupt-vektor `0x8000_0200`, `ERET`), COP1 FPU. |
-| **EE IL-JIT (Dynarec)** | Adaptiv | Efter 32 observationer kan återkommande block kompileras. Koden valideras mot minnet vid varje anrop. Ps2Adapter använder JIT där .NET stöder dynamisk kompilering, med undantag för Android. Sätt `EUTHERDRIVE_PS2_DISABLE_JIT=1` före start för att köra tolken i appen. Headless har `--no-jit`. |
+| **EE IL-JIT (Dynarec)** | Adaptiv | Efter 32 observationer kan återkommande block kompileras. LQ och SQ flyttar hela 128-bitarsregister. Koden valideras mot minnet vid varje anrop. Ps2Adapter använder JIT där .NET stöder dynamisk kompilering, med undantag för Android. Sätt `EUTHERDRIVE_PS2_DISABLE_JIT=1` före start för att köra tolken i appen. Headless har `--no-jit`. |
 | **VU0 (COP2) & VU1** | Fungerande | `EutherEmotion.Core/Cpu/Vu0State.cs` (komplett 3D-matte: `VMULA`/`VMADDA`/`VMSUBA`, `VFTOI`/`VITOF`, `VDIV`/`VSQRT`/`VRSQRT`, `VOPMULA`/`VOPMSUB`, `VCLIPw`), `Vu1Unit.cs` (VLIW micro-mode + `XGKICK` -> GIF PATH1). |
 | **Minne, Bus, DMAC, VIF, SIF** | Fungerande | `EeMemory.cs` (32 MB RDRAM, 16 KB Scratchpad, 4 MB BIOS, 2 MB IOP RAM, 4 KB fastmem + TLB KSEG3-mappning), `EeBus.cs`, `EeDmac.cs` (10 kanaler, chain mode, 64-bit `TTE=1`), `VifUnit.cs`, `SifController.cs`, `MchController.cs`. |
 | **GIF & GS (Software + Hardware-gränssnitt)** | Fungerande | `GifController.cs` (`PACKED`/`REGLIST`/`IMAGE`), `SoftwareGsRenderer.cs` (4 MB VRAM, `SMODE2`/`DISPLAY`/`DISPFB` interlace-scanout, `FBMSK`, `ALPHA_1/2`, `TEST_1/2` alpha- & Z-test, `ZBUF_1/2`, `PSMT8`/`PSMT4` CLUT-paletter, `PSMCT16`/`24`/`32`, `BITBLTBUF`/`HWREG`, `ST`/`UV`-texturer, `OnVBlank` `VSINT`/`FIELD` + `FINISH`/`SIGNAL` IRQ), `HardwareGsRenderer.cs` (GPU-batcher förberedd för OpenGL/Vulkan). |

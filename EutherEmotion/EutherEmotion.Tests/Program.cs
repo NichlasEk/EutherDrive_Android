@@ -888,6 +888,8 @@ internal static unsafe class Program
         Run("SIO2 DualShock 2 Port 0 controller protocol", TestDualShock2Sio2);
         Run("EE JIT partial slices, trace and code changes", TestJitSlices);
         Run("EE JIT store loop and code alias", TestJitStoreLoop);
+        Run("EE JIT quadword loop and delay slot", TestJitQuadwordLoop);
+        Run("EE JIT quadword transfers, MMIO and code alias", TestJitQuadwords);
         Run("EE JIT store and page boundary", TestJitStoreBoundary);
         Run("EE IL-JIT Dynarec equivalence vs Interpreter", TestEeJitEquivalence);
         Run("EE IL-JIT fastmem LB/LBU/LH/LHU/LW/SW/LD/SD & MOVZ/MOVN", TestEeJitFastmemAndOps);
@@ -1498,6 +1500,87 @@ internal static unsafe class Program
         AssertEq(state.ReadGprS32(8), 78, "Both iterations see the modified ADDIU");
         AssertEq(state.Pc, entry, "Branch after changed code");
         AssertEq(state.InstructionsExecuted, 264ul, "No double counting on store exit");
+    }
+
+    private static void TestJitQuadwordLoop()
+    {
+        using var ps2 = new Ps2System();
+        const uint entry = 0x100000, source = 0x200000, dest = 0x210000;
+        ps2.Bus.Write32(entry, EncodeI(0x1F, 9, 10, 0)); // SQ
+        ps2.Bus.Write32(entry + 4, EncodeI(9, 8, 8, 16));
+        ps2.Bus.Write32(entry + 8, EncodeI(9, 9, 9, 16));
+        ps2.Bus.Write32(entry + 12, EncodeI(5, 8, 11, -4));
+        ps2.Bus.Write32(entry + 16, EncodeI(0x1E, 8, 10, 0)); // LQ even on loop exit
+        const int count = 512;
+        for (uint i = 0; i <= count; i++)
+            ps2.Bus.Write128(source + i * 16, Vector128.Create(i, ~i, i * 7, 0xD0000000u | i));
+
+        var cpu = ps2.Ee;
+        cpu.Reset(entry);
+        cpu.State.WriteGprU64(8, source);
+        cpu.State.WriteGprU64(9, dest);
+        cpu.State.WriteGpr128(10, ps2.Bus.Read128(source));
+        cpu.State.WriteGprU64(11, source + count * 16);
+        var reference = new EeInterpreter(ps2.Bus) { State = cpu.State };
+        // Preserve the actual destination so the reference cannot conceal a missed store.
+        reference.State.WriteGprU64(9, dest + 0x10000);
+        for (int i = 0; i < count * 5; i++) reference.Step();
+        for (int i = 0; i < 32; i++) ps2.Jit.RunBlock(5);
+        for (int left = (count - 32) * 5; left > 0; left -= 127)
+            ps2.Jit.RunBlock(Math.Min(left, 127));
+
+        Assert(ps2.Jit.CompiledInstructions > 2000, "Compiled loop across split budgets");
+        for (uint i = 0; i < count; i++)
+            Assert(ps2.Bus.Read128(dest + i * 16) == ps2.Bus.Read128(dest + 0x10000 + i * 16), $"SQ {i}");
+        reference.State.WriteGprU64(9, reference.State.ReadGprU64(9) - 0x10000);
+        EeState actual = cpu.State, expected = reference.State;
+        Assert(new ReadOnlySpan<byte>(&actual, sizeof(EeState)).SequenceEqual(
+            new ReadOnlySpan<byte>(&expected, sizeof(EeState))), "Complete EE state after LQ delay slot");
+    }
+
+    private static void TestJitQuadwords()
+    {
+        using var ps2 = new Ps2System();
+        const uint entry = 0x100000, source = 0x200FF0, dest = 0x210000;
+        var data = Vector128.Create(EncodeI(9, 0, 12, 73), 0xDEADBEEFu, 0x80000000u, 0x12345678u);
+        ps2.Bus.Write128(source, data);
+        ps2.Bus.Write32(entry, EncodeI(0x1E, 8, 8, -1)); // LQ, base aliases destination
+        ps2.Bus.Write32(entry + 4, EncodeI(0x1E, 10, 0, 0));
+        ps2.Bus.Write32(entry + 8, EncodeI(0x1F, 11, 0, 16));
+        ps2.Bus.Write32(entry + 12, EncodeI(0x1F, 9, 8, 7));
+        ps2.Bus.Write32(entry + 16, EncodeI(9, 0, 12, 1));
+        ps2.Bus.Write32(entry + 20, 0xC); // end of straight-line block
+
+        void Run(uint target, uint discard)
+        {
+            ps2.Ee.Reset(entry);
+            ref var state = ref ps2.Ee.State;
+            state.WriteGprU64(8, source + 16);
+            state.WriteGprU64(9, target);
+            state.WriteGprU64(10, discard);
+            state.WriteGprU64(11, dest);
+            ps2.Bus.Write128(dest + 16, data);
+            AssertEq(ps2.Jit.RunBlock(5), 5, "Quadword budget");
+            Assert(state.ReadGpr128(8) == data, "LQ at end of page");
+            Assert(state.ReadGpr128(0) == Vector128<uint>.Zero, "LQ preserves zero");
+            Assert(ps2.Bus.Read128(dest + 16) == Vector128<uint>.Zero, "SQ from zero");
+            AssertEq(state.InstructionsExecuted, 5ul, "Quadword counters");
+        }
+
+        for (int i = 0; i < 31; i++) Run(dest, source);
+        ps2.Bus.Write128(dest, Vector128<uint>.Zero);
+        Run(dest, source);
+        AssertEq(ps2.Jit.CompiledInstructions, 5L, "Compile through both stores");
+        Assert(ps2.Bus.Read128(dest) == data, "Unaligned SQ writes all lanes");
+
+        int accesses = 0;
+        ps2.Bus.LogMmio = _ => accesses++;
+        Run(0x1000E800, 0x1000E900);
+        AssertEq(accesses, 8, "Discarded LQ and SQ each transfer four MMIO words");
+        AssertEq(ps2.Jit.CompiledInstructions, 9L, "Exit after MMIO");
+        Run(0x80100010, source);
+        AssertEq(ps2.Jit.CompiledInstructions, 13L, "Exit after aliased SQ");
+        AssertEq(ps2.Ee.State.ReadGprS32(12), 73, "Re-fetch overwritten instruction");
     }
 
     private static void TestJitStoreBoundary()

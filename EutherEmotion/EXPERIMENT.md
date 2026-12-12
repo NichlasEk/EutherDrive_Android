@@ -646,3 +646,69 @@ tio bilder som `0bee7f7e` vid 7–16 miljarder instruktioner, med
 2 350 283 XGKICK, 9 734 825 GS-primitiver och Halted=0. Körningen
 tog 114,51 s mot tidigare 106,09 s och överlappade UI-bygget och
 andra tester. UI-byggets PS2-kärna matchade adapterprovets SHA-256.
+
+## 2026-12-12 – EE-register, 128-bitars minnesåtkomst och längre JIT-block
+
+LQ och SQ stod tillsammans för ungefär 10 % av de tolkade
+instruktionerna i ett stickprov från första banan i Gradius V.
+Stickprovet omfattade var 151:a tolkade körsekvens utanför tomgång
+mellan 10 och 12 miljarder instruktioner.
+
+- JIT lägger till den teckenutökade förskjutningen innan adressen
+  avrundas nedåt till ett 16-bytesblock. LQ och SQ använder hela
+  128-bitarsregistret. Minnesmappad I/O går via EeBus även för läsning
+  till nollregistret.
+- Raka block kan fortsätta efter en skrivning till en annan minnessida.
+  Vid I/O, möjlig sidövergång eller skrivning till samma fysiska sida
+  som koden hämtas nästa instruktion på nytt.
+- Tolken använder direkta referenser till register i EeState. .NET kan
+  lägga Step direkt i körslingan och nollställa hela nollregistret med
+  en vektorskrivning. Detta gäller även när EE-JIT är avstängd.
+
+Två nya testfall kontrollerar bland annat en kopieringsslinga med LQ
+efter en förgrening, delade instruktionsbudgetar, en ändrad instruktion
+via KSEG0 och antal I/O-anrop. Slingan jämför 512 kopierade värden
+och hela EE-tillståndet med enkelstegning. En ren Release-kopia
+byggde utan varningar. Alla 57 tester gick igenom med standardvärden
+och med DOTNET_EnableHWIntrinsic=0 samt DOTNET_PROCESSOR_COUNT=2.
+
+### Adapterprov
+
+Testet använder Ps2Adapter, trådad mjukvaru-GS och EE-JIT på Linux
+x64. Med första RunFrame numrerad 0 hålls vänster nere 427–436,
+Start 875–882, 1119–1126 och 1383–1390 samt kryss 458–467,
+1607–1614, 1831–1838, 2055–2062 och 2258–2265. Varje anrop följs
+av GetAudioBuffer, Flush och GetFrameBuffer. Var hundrade bild sparas
+lokalt och SHA-256 beräknas över alla PCM-värden i varje intervall.
+
+| Första jämförelsen | 10836711 | Enbart ändrad EE-JIT | Även ändrad tolk |
+|---|---:|---:|---:|
+| Kompilerade instruktioner | 126 626 272 | 144 671 171 | 144 671 171 |
+| Tid för 2 500 bilder | 75,36 s | 73,99 s | 64,79 s |
+| Bild 2 001–2 500 | 20,07 s | 20,41 s | 17,37 s |
+
+Alla 25 bilder, 25 PCM-kontrollsummor och XGKICK-räknare matchade
+baslinjen i båda försöken. Bakgrundslasten varierade. Enbart ökad
+JIT-täckning gav ingen tydlig tidsvinst på första banan.
+
+### Långprov och integration
+
+Med fast klocka och 16 miljarder instruktioner matchade alla tio
+PPM-bilder från 7 till 16 miljarder instruktioner version 10836711
+bytevis. Slutvärdena var 2 350 283 XGKICK, 9 734 825 GS-primitiver
+och Halted=0. EE-JIT genererade 3 276 block som tillsammans körde
+150 010 100 instruktioner. Långprovet överlappade byggen och tester.
+
+UI-bygget hade 504 varningar och 0 fel. SHA-256 för PS2-kärnan i UI
+var samma som i adapterprovet. Ps2Adapter använder fortfarande tolken
+på Android. Mätningarna gäller Linux x64 utan öppet UI-fönster.
+
+### Omtest utan samtidiga byggen eller andra testkörningar
+
+Jag körde 10836711 och den nya kärnan i följd med samma adapter.
+Hela provet tog 74,06 respektive 67,71 s. Bild 2 001–2 500 tog
+19,72 respektive 17,32 s, cirka 25,4 och 28,9 emulerade bildrutor/s.
+Samtliga 25 BGRA-bilder, PCM-kontrollsummor och XGKICK-tal matchade
+även i omtestet. Väntan på GS i menyn under bild 501–1 000 ökade
+från 4,31 till 5,05 s. Väntan mäter hur länge CPU-tråden står still
+vid Flush och beror även på när den når anropet.

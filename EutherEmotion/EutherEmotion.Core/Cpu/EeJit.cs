@@ -1,6 +1,7 @@
 using System.Reflection;
 using System.Reflection.Emit;
 using System.Runtime.InteropServices;
+using System.Runtime.Intrinsics;
 using EutherEmotion.Core.Memory;
 
 namespace EutherEmotion.Core.Cpu;
@@ -37,10 +38,12 @@ public sealed unsafe class EeJit
     private static readonly MethodInfo BusRead16Method = typeof(EeBus).GetMethod(nameof(EeBus.Read16))!;
     private static readonly MethodInfo BusRead32Method = typeof(EeBus).GetMethod(nameof(EeBus.Read32))!;
     private static readonly MethodInfo BusRead64Method = typeof(EeBus).GetMethod(nameof(EeBus.Read64))!;
+    private static readonly MethodInfo BusRead128Method = typeof(EeBus).GetMethod(nameof(EeBus.Read128))!;
     private static readonly MethodInfo BusWrite8Method = typeof(EeBus).GetMethod(nameof(EeBus.Write8))!;
     private static readonly MethodInfo BusWrite16Method = typeof(EeBus).GetMethod(nameof(EeBus.Write16))!;
     private static readonly MethodInfo BusWrite32Method = typeof(EeBus).GetMethod(nameof(EeBus.Write32))!;
     private static readonly MethodInfo BusWrite64Method = typeof(EeBus).GetMethod(nameof(EeBus.Write64))!;
+    private static readonly MethodInfo BusWrite128Method = typeof(EeBus).GetMethod(nameof(EeBus.Write128))!;
 
     public int CompiledBlockCount => _cache.Count;
 
@@ -130,11 +133,11 @@ public sealed unsafe class EeJit
         return total + _interpreter.RunBlock(maxInstructions - total);
     }
 
-    private static bool IsStore(uint instr) => (instr >> 26) is 0x28 or 0x29 or 0x2B or 0x3F;
+    private static bool IsStore(uint instr) => (instr >> 26) is 0x1F or 0x28 or 0x29 or 0x2B or 0x3F;
 
     private static int BlockLength(ReadOnlySpan<uint> words)
     {
-        int n = 0, firstStore = 0;
+        int n = 0;
         while (n < Math.Min(64, words.Length))
         {
             uint instr = words[n];
@@ -143,10 +146,7 @@ public sealed unsafe class EeJit
                 return n + 2;
             if (!CanCompileStraightLine(instr)) break;
             n++;
-            if (firstStore == 0 && IsStore(instr)) firstStore = n;
         }
-        // Only a loop is worth emitting guards for intermediate stores.
-        if (firstStore != 0) n = firstStore;
         return n >= 4 ? n : 0;
     }
 
@@ -181,7 +181,7 @@ public sealed unsafe class EeJit
         for (; count < body; count++, pc += 4)
         {
             EmitInstruction(il, code[count], addrLocal, pageLocal);
-            if (loop && IsStore(code[count]))
+            if ((loop || count + 1 < body) && IsStore(code[count]))
                 EmitStoreGuard(il, pc + 4, count + 1, executedLocal, addrLocal, pageLocal, exitLabel);
         }
 
@@ -246,7 +246,7 @@ public sealed unsafe class EeJit
     }
 
     // A mapped store to another physical page cannot change this single-page
-    // loop. Re-fetch the next instruction after MMIO, a possible page crossing
+    // block. Re-fetch the next instruction after MMIO, a possible page crossing
     // or a store through any virtual alias of the code page.
     private static void EmitStoreGuard(ILGenerator il, uint nextPc, int completed,
         LocalBuilder executed, LocalBuilder addr, LocalBuilder page, Label exit)
@@ -289,7 +289,7 @@ public sealed unsafe class EeJit
                 _ => false
             },
             0x09 or 0x0A or 0x0B or 0x0C or 0x0D or 0x0E or 0x0F or 0x19 or
-            0x20 or 0x21 or 0x23 or 0x24 or 0x25 or 0x27 or
+            0x1E or 0x1F or 0x20 or 0x21 or 0x23 or 0x24 or 0x25 or 0x27 or
             0x28 or 0x29 or 0x2B or 0x33 or 0x37 or 0x3F => true,
             _ => false
         };
@@ -405,6 +405,11 @@ public sealed unsafe class EeJit
                 EmitLoadGprU64(il, rs); il.Emit(OpCodes.Ldc_I8, (long)simm); il.Emit(OpCodes.Add); il.Emit(OpCodes.Stind_I8);
                 break;
 
+            case 0x1E: // LQ
+            case 0x1F: // SQ
+                EmitQuadword(il, rs, rt, simm, addrLocal, pageLocal, op == 0x1F);
+                break;
+
             // Fastmem inlined Loads (fallback to EeBus on MMIO)
             case 0x20: EmitFastLoad(il, rs, rt, simm, addrLocal, pageLocal, OpCodes.Ldind_I1, OpCodes.Conv_I8, BusRead8Method, signExtendSmall: true, sizeBits: 8); break;   // LB
             case 0x21: EmitFastLoad(il, rs, rt, simm, addrLocal, pageLocal, OpCodes.Ldind_I2, OpCodes.Conv_I8, BusRead16Method, signExtendSmall: true, sizeBits: 16); break; // LH
@@ -422,19 +427,21 @@ public sealed unsafe class EeJit
         }
     }
 
-    private void EmitFastLoad(
-        ILGenerator il, int rs, int rt, short simm,
-        LocalBuilder addrLocal, LocalBuilder pageLocal,
-        OpCode ldindOp, OpCode convOp, MethodInfo fallbackMethod,
-        bool signExtendSmall, int sizeBits)
+    private void EmitMemoryAddress(ILGenerator il, int rs, short simm, LocalBuilder addrLocal,
+        LocalBuilder pageLocal, bool store, bool quadword = false)
     {
         // addr = (uint)(Gpr[rs] + simm)
         EmitLoadGprU32(il, rs);
         if (simm != 0) { il.Emit(OpCodes.Ldc_I4, (int)simm); il.Emit(OpCodes.Add); }
+        if (quadword)
+        {
+            // LQ/SQ round down after adding the signed displacement, like EeBus.
+            il.Emit(OpCodes.Ldc_I4, -16);
+            il.Emit(OpCodes.And);
+        }
         il.Emit(OpCodes.Stloc, addrLocal);
 
-        // page = ReadPages[addr >> 12]
-        il.Emit(OpCodes.Ldc_I8, (long)_bus.Memory.ReadPages);
+        il.Emit(OpCodes.Ldc_I8, (long)(store ? _bus.Memory.WritePages : _bus.Memory.ReadPages));
         il.Emit(OpCodes.Conv_I);
         il.Emit(OpCodes.Ldloc, addrLocal);
         il.Emit(OpCodes.Ldc_I4, EeMemory.PageShift);
@@ -445,7 +452,65 @@ public sealed unsafe class EeJit
         il.Emit(OpCodes.Add);
         il.Emit(OpCodes.Ldind_I);
         il.Emit(OpCodes.Stloc, pageLocal);
+    }
 
+    private void EmitQuadword(ILGenerator il, int rs, int rt, short simm, LocalBuilder addr,
+        LocalBuilder page, bool store)
+    {
+        EmitMemoryAddress(il, rs, simm, addr, page, store, quadword: true);
+        Label mmio = il.DefineLabel(), done = il.DefineLabel();
+        Type vector = typeof(Vector128<uint>);
+        il.Emit(OpCodes.Ldloc, page);
+        il.Emit(OpCodes.Brfalse, mmio);
+
+        if (!store && rt != 0) EmitStoreGprAddress(il, rt);
+        il.Emit(OpCodes.Ldloc, page);
+        il.Emit(OpCodes.Ldloc, addr);
+        il.Emit(OpCodes.Ldc_I4, EeMemory.PageMask);
+        il.Emit(OpCodes.And);
+        il.Emit(OpCodes.Conv_U);
+        il.Emit(OpCodes.Add);
+        if (store)
+        {
+            EmitStoreGprAddress(il, rt);
+            il.Emit(OpCodes.Ldobj, vector);
+            il.Emit(OpCodes.Stobj, vector);
+        }
+        else
+        {
+            il.Emit(OpCodes.Ldobj, vector);
+            if (rt != 0) il.Emit(OpCodes.Stobj, vector);
+            else il.Emit(OpCodes.Pop);
+        }
+        il.Emit(OpCodes.Br, done);
+
+        // A load into $zero must still perform the bus read.
+        il.MarkLabel(mmio);
+        if (!store && rt != 0) EmitStoreGprAddress(il, rt);
+        il.Emit(OpCodes.Ldarg_1);
+        il.Emit(OpCodes.Ldloc, addr);
+        if (store)
+        {
+            EmitStoreGprAddress(il, rt);
+            il.Emit(OpCodes.Ldobj, vector);
+            il.Emit(OpCodes.Call, BusWrite128Method);
+        }
+        else
+        {
+            il.Emit(OpCodes.Call, BusRead128Method);
+            if (rt != 0) il.Emit(OpCodes.Stobj, vector);
+            else il.Emit(OpCodes.Pop);
+        }
+        il.MarkLabel(done);
+    }
+
+    private void EmitFastLoad(
+        ILGenerator il, int rs, int rt, short simm,
+        LocalBuilder addrLocal, LocalBuilder pageLocal,
+        OpCode ldindOp, OpCode convOp, MethodInfo fallbackMethod,
+        bool signExtendSmall, int sizeBits)
+    {
+        EmitMemoryAddress(il, rs, simm, addrLocal, pageLocal, store: false);
         Label slowPath = il.DefineLabel();
         Label done = il.DefineLabel();
 
@@ -492,22 +557,7 @@ public sealed unsafe class EeJit
         LocalBuilder addrLocal, LocalBuilder pageLocal,
         OpCode stindOp, MethodInfo fallbackMethod, int sizeBits)
     {
-        EmitLoadGprU32(il, rs);
-        if (simm != 0) { il.Emit(OpCodes.Ldc_I4, (int)simm); il.Emit(OpCodes.Add); }
-        il.Emit(OpCodes.Stloc, addrLocal);
-
-        il.Emit(OpCodes.Ldc_I8, (long)_bus.Memory.WritePages);
-        il.Emit(OpCodes.Conv_I);
-        il.Emit(OpCodes.Ldloc, addrLocal);
-        il.Emit(OpCodes.Ldc_I4, EeMemory.PageShift);
-        il.Emit(OpCodes.Shr_Un);
-        il.Emit(OpCodes.Conv_U);
-        il.Emit(OpCodes.Ldc_I4, sizeof(byte*));
-        il.Emit(OpCodes.Mul);
-        il.Emit(OpCodes.Add);
-        il.Emit(OpCodes.Ldind_I);
-        il.Emit(OpCodes.Stloc, pageLocal);
-
+        EmitMemoryAddress(il, rs, simm, addrLocal, pageLocal, store: true);
         Label slowPath = il.DefineLabel();
         Label done = il.DefineLabel();
 

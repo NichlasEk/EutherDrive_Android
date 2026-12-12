@@ -67,8 +67,7 @@ public unsafe struct EeState
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public ulong ReadGprU64(int reg)
     {
-        fixed (uint* p = Gpr)
-            return *(ulong*)(p + reg * 4);
+        return Unsafe.As<uint, ulong>(ref Gpr[reg * 4]);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -77,8 +76,7 @@ public unsafe struct EeState
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public Vector128<uint> ReadGpr128(int reg)
     {
-        fixed (uint* p = Gpr)
-            return Vector128.Load(p + reg * 4);
+        return Vector128.LoadUnsafe(ref Gpr[reg * 4]);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -86,32 +84,28 @@ public unsafe struct EeState
     {
         if (reg == 0) return;
         // 32-bit operations sign-extend into the lower 64 bits on MIPS64/R5900; upper 64 bits are preserved.
-        fixed (uint* p = Gpr)
-            *(long*)(p + reg * 4) = value;
+        Unsafe.As<uint, long>(ref Gpr[reg * 4]) = value;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteGprU64(int reg, ulong value)
     {
         if (reg == 0) return;
-        fixed (uint* p = Gpr)
-            *(ulong*)(p + reg * 4) = value;
+        Unsafe.As<uint, ulong>(ref Gpr[reg * 4]) = value;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteGprS64(int reg, long value)
     {
         if (reg == 0) return;
-        fixed (uint* p = Gpr)
-            *(long*)(p + reg * 4) = value;
+        Unsafe.As<uint, long>(ref Gpr[reg * 4]) = value;
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void WriteGpr128(int reg, Vector128<uint> value)
     {
         if (reg == 0) return;
-        fixed (uint* p = Gpr)
-            value.Store(p + reg * 4);
+        value.StoreUnsafe(ref Gpr[reg * 4]);
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

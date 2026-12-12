@@ -47,6 +47,7 @@ public sealed unsafe class EeInterpreter
         Array.Clear(_tlb);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public int RunBlock(int maxInstructions)
     {
         if (maxInstructions >= 32 && State.Halted == 0 && TraceHook == null &&
@@ -97,7 +98,7 @@ public sealed unsafe class EeInterpreter
         return true;
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Step()
     {
         if (State.Halted != 0)
@@ -120,10 +121,7 @@ public sealed unsafe class EeInterpreter
         if (instr != 0) ExecuteInstruction(pc, instr);
 
         // Enforce $zero == 0
-        State.Gpr[0] = 0;
-        State.Gpr[1] = 0;
-        State.Gpr[2] = 0;
-        State.Gpr[3] = 0;
+        Vector128<uint>.Zero.StoreUnsafe(ref State.Gpr[0]);
 
         if (wasBranchPending && !_pcOverridden)
         {
