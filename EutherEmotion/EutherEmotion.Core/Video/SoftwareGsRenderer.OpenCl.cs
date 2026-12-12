@@ -27,16 +27,24 @@ public sealed partial class SoftwareGsRenderer
     private struct PaletteState
     {
         public uint Fb, Zb, Tex;
-        public int Stride, ZMap, Tw, Th, TexStride, Count, Top, EightBit;
+        public int Stride, ZMap, Tw, Th, TexStride, Count, Top, EightBit, WriteDepth;
     }
 
     // Called only after IndependentRows proved non-overlap and page bounds.
     private unsafe bool TryGpuPalette(int ctx)
     {
         if (!_useGpu || _estimatedPixels < 65536 || (EffectivePrim & 0x110) != 0x10 ||
-            (_texPsm[ctx] != 0x14 && !_usePalette8) || _testReg[ctx] != 0x5000D || !_zbufMask[ctx] ||
+            _texPsm[ctx] is not (0x13 or 0x14) || _testReg[ctx] != 0x5000D ||
             _zFormat[ctx] is not (0x32 or 0x3A) || _fbMask[ctx] != 0xFF000000) return false;
-        if (_batchBlends && (byte)_alphaReg[ctx] != 0x48) return false;
+        bool writeDepth = !_zbufMask[ctx], eightBit = _texPsm[ctx] == 0x13;
+        if (writeDepth)
+        {
+            // Returning both surfaces costs more than CPU bands on sparse
+            // draws. Reserve writable Z for larger batches.
+            if (_estimatedPixels < 131072 || _batchBlends || _texTcc[ctx] != 1 || _texTfx[ctx] != 0) return false;
+        }
+        else if ((eightBit && !_usePalette8) || (_batchBlends && (byte)_alphaReg[ctx] != 0x48))
+            return false;
 
         // Keep STQ finite even after weighting, and conversion in Int32 range.
         static bool Safe(Vertex v) => v.Q is >= 1e-12f and <= 1e12f &&
@@ -45,7 +53,9 @@ public sealed partial class SoftwareGsRenderer
         for (int i = 0; i < _triangleCount; i++)
         {
             ref readonly var t = ref _triangles![i];
-            if (t.Area > 1 << 24 || Color(t.A) != Color(t.C) || Color(t.B) != Color(t.C) ||
+            if (writeDepth ? t.A.A != 128 || t.B.A != 128 || t.C.A != 128
+                : Color(t.A) != Color(t.C) || Color(t.B) != Color(t.C)) return false;
+            if (t.Area > 1 << 24 ||
                 !Safe(t.A) || !Safe(t.B) || !Safe(t.C)) return false;
         }
 
@@ -56,6 +66,11 @@ public sealed partial class SoftwareGsRenderer
                 _gpu = new OpenClPalette(_triangles!.Length);
                 _gpu.Initialize();
             }
+            // Neutral modulation applies CSA and CSM ordering while preserving
+            // the texel. The kernel modulates it after interpolating RGB.
+            if (writeDepth)
+                ShadePalette(ctx, new Vertex { R = 128, G = 128, B = 128, A = 128 },
+                    _palette8.AsSpan(0, eightBit ? 256 : 16), false);
             for (int i = 0; i < _triangleCount; i++)
             {
                 ref readonly var t = ref _triangles![i];
@@ -74,7 +89,13 @@ public sealed partial class SoftwareGsRenderer
                     S1 = b.S, T1 = b.T, Q1 = b.Q,
                     S2 = c.S, T2 = c.T, Q2 = c.Q
                 };
-                if (!_usePalette8) ShadePalette(ctx, c, new Span<uint>(p.Colors, 16), t.Blend);
+                if (writeDepth)
+                {
+                    p.Colors[0] = Color(a);
+                    p.Colors[1] = Color(b);
+                    p.Colors[2] = Color(c);
+                }
+                else if (!eightBit) ShadePalette(ctx, c, new Span<uint>(p.Colors, 16), t.Blend);
                 _gpu.Triangles[i] = p;
             }
             _gpu.Draw(_vram, _right, _bottom, new PaletteState
@@ -82,7 +103,8 @@ public sealed partial class SoftwareGsRenderer
                 Fb = _fbBase[ctx], Zb = _zbufBase[ctx], Tex = _texBase[ctx],
                 Stride = _fbWidth[ctx] >> 6, ZMap = _zFormat[ctx] == 0x32 ? 2048 : 6144,
                 Tw = _texWidth[ctx], Th = _texHeight[ctx], TexStride = _texBufWidth[ctx] >> 7,
-                Count = _triangleCount, Top = _top, EightBit = _usePalette8 ? 1 : 0
+                Count = _triangleCount, Top = _top, EightBit = eightBit ? 1 : 0,
+                WriteDepth = writeDepth ? 1 : 0
             }, _palette8);
             _gpuBatches++;
             return true;
@@ -161,24 +183,35 @@ public sealed partial class SoftwareGsRenderer
             int columns = (right >> 6) + 1;
             int bytes = ((bottom >> 5) * g.Stride + columns) * 8192;
             int zBytes = ((bottom >> 6) * g.Stride + columns) * 8192;
-            if (g.EightBit != 0)
+            int fbSkip = (g.Top >> 5) * g.Stride * 8192;
+            int zSkip = (g.Top >> 6) * g.Stride * 8192;
+            uint fb = g.Fb + (uint)fbSkip, zb = g.Zb + (uint)zSkip;
+            bytes -= fbSkip;
+            zBytes -= zSkip;
+            if (g.EightBit != 0 || g.WriteDepth != 0)
                 fixed (uint* colors = palette8) Upload(_colors, 0, 256 * sizeof(uint), colors);
             int texBytes = (((g.Th - 1) >> (g.EightBit != 0 ? 6 : 7)) * g.TexStride + ((g.Tw - 1) >> 7) + 1) * 8192;
             fixed (byte* src = ram)
             {
-                Upload(_ram, g.Fb, bytes, src + g.Fb);
-                Upload(_ram, g.Zb, zBytes, src + g.Zb);
+                Upload(_ram, fb, bytes, src + fb);
+                Upload(_ram, zb, zBytes, src + zb);
                 Upload(_ram, g.Tex, texBytes, src + g.Tex);
             }
             fixed (PaletteTriangle* batch = Triangles) Upload(_batch, 0, g.Count * sizeof(PaletteTriangle), batch);
             Check(clSetKernelArg(_kernel, 3, (nuint)sizeof(PaletteState), &g));
             nuint* size = stackalloc nuint[2] { (nuint)(right + 1), (nuint)(bottom - g.Top + 1) };
             Check(clEnqueueNDRangeKernel(_queue, _kernel, 2, null, size, null, 0, 0, 0));
-            // Publish only after a successful blocking read. A failed transfer
-            // leaves the original destination intact for CPU blending.
+            // Commit both disjoint surfaces together. CPU fallback must start
+            // from pristine VRAM even when the second read fails.
             fixed (byte* dst = _result)
-                Check(clEnqueueReadBuffer(_queue, _ram, 1, g.Fb, (nuint)bytes, dst, 0, 0, 0));
-            _result.AsSpan(0, bytes).CopyTo(ram.AsSpan((int)g.Fb));
+            {
+                Check(clEnqueueReadBuffer(_queue, _ram, 1, fb, (nuint)bytes, dst, 0, 0, 0));
+                if (g.WriteDepth != 0)
+                    Check(clEnqueueReadBuffer(_queue, _ram, 1, zb, (nuint)zBytes, dst + bytes, 0, 0, 0));
+            }
+            _result.AsSpan(0, bytes).CopyTo(ram.AsSpan((int)fb));
+            if (g.WriteDepth != 0)
+                _result.AsSpan(bytes, zBytes).CopyTo(ram.AsSpan((int)zb));
         }
 
         public void Dispose()

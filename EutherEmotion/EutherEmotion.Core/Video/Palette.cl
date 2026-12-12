@@ -12,7 +12,7 @@ typedef struct {
 
 typedef struct {
     uint fb, zb, tex;
-    int stride, zMap, tw, th, texStride, count, top, eightBit;
+    int stride, zMap, tw, th, texStride, count, top, eightBit, writeDepth;
 } State;
 
 __kernel void palette(__global uchar *ram, __global const ushort *map,
@@ -35,7 +35,8 @@ __kernel void palette(__global uchar *ram, __global const ushort *map,
         int c = t->area - a - b;
         if (a < t->min0 || b < t->min1 || c < t->min2) continue;
         ulong z = (ulong)a*t->z0 + (ulong)b*t->z1 + (ulong)c*t->z2;
-        if ((ushort)(z / (ulong)t->area) < depth) continue;
+        ushort incoming = (ushort)(z / (ulong)t->area);
+        if (incoming < depth) continue;
         float q = a*t->q0 + b*t->q1 + c*t->q2;
         if (q == 0) q = t->area;
         float s = (a*t->s0 + b*t->s1 + c*t->s2) / q * g.tw;
@@ -48,9 +49,21 @@ __kernel void palette(__global uchar *ram, __global const ushort *map,
         int nibble = ((row >> shift)*g.texStride + (u >> 7))*16384
                    + map[offset + (row & ((1 << shift)-1))*128 + (u & 127)];
         int texel = ram[g.tex + (nibble >> 1)];
-        uchar4 src = as_uchar4(g.eightBit ? palette8[texel] :
-                              t->palette[(texel >> ((nibble & 1)*4)) & 15]);
-        if (src.w) dst.xyz = t->additive ? add_sat(dst.xyz, src.xyz) : src.xyz;
+        int index = g.eightBit ? texel : (texel >> ((nibble & 1)*4)) & 15;
+        uchar4 src = as_uchar4(g.eightBit || g.writeDepth ? palette8[index] : t->palette[index]);
+        if (!src.w) continue;
+        if (g.writeDepth) {
+            // RGB numerators fit uint because the weights sum to area <= 2^24.
+            uint3 rgb = convert_uint3(as_uchar4(t->palette[0]).xyz) * (uint)a
+                      + convert_uint3(as_uchar4(t->palette[1]).xyz) * (uint)b
+                      + convert_uint3(as_uchar4(t->palette[2]).xyz) * (uint)c;
+            rgb /= (uint)t->area;
+            dst.xyz = convert_uchar3_sat((rgb * convert_uint3(src.xyz)) >> 7);
+            depth = incoming;
+        } else {
+            dst.xyz = t->additive ? add_sat(dst.xyz, src.xyz) : src.xyz;
+        }
     }
     vstore4(dst, 0, ram + fb);
+    if (g.writeDepth) *(__global ushort *)(ram + (zb ^ 0x1800)) = depth;
 }

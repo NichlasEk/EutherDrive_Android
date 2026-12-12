@@ -5,11 +5,11 @@ using EutherEmotion.Core.Video;
 namespace EutherEmotion.Core.Cpu;
 
 /// <summary>
-/// Vector Unit 1 (VU1) VLIW micro-mode interpreter.
+/// Vector Unit 1 (VU1) VLIW micro-mode interpreter and adaptive compiler.
 /// Executes 64-bit instruction pairs (Upper float SIMD + Lower integer/memory/branch/XGKICK)
 /// from 16 KB VU1 Code Memory and feeds XGKICK GIF packets to GIF PATH1.
 /// </summary>
-public sealed unsafe class Vu1Unit
+public sealed unsafe partial class Vu1Unit
 {
     private readonly byte* _codeMem; // 16 KB (2048 x 64-bit instructions)
     private readonly byte* _dataMem; // 16 KB (1024 x 128-bit qwords)
@@ -43,6 +43,7 @@ public sealed unsafe class Vu1Unit
 
     public void Reset()
     {
+        ResetCompiler();
         Array.Clear(Vf);
         Array.Clear(Vi);
         Vf[0] = Vector128.Create(0f, 0f, 0f, 1f);
@@ -76,8 +77,23 @@ public sealed unsafe class Vu1Unit
         Vf[0] = Vector128.Create(0f, 0f, 0f, 1f);
         long initialCount = MicroInstructionsExecuted;
         int executed = 0;
+        bool jit = UseJit && BitConverter.IsLittleEndian && RuntimeFeature.IsDynamicCodeCompiled;
+        bool entry = jit;
         while (executed < maxSteps)
         {
+            if (entry && maxSteps - executed >= MinimumPairs &&
+                GetBlock(pc, maxSteps - executed) is { } block)
+            {
+                branchTarget = block.Run(this);
+                int length = block.Code.Length;
+                pc = (pc + (uint)length * 8) & 0x3FF8;
+                executed += length;
+                CompiledPairs += length;
+                entry = branchTarget == NoBranch;
+                continue;
+            }
+            // Taken branches re-enter compiled code after their delay pair.
+            entry = jit && branchTarget != NoBranch;
             uint* pair = (uint*)(_codeMem + pc);
             uint lower = pair[0], upper = pair[1];
 
@@ -96,19 +112,7 @@ public sealed unsafe class Vu1Unit
             }
             else if (lower < 0x04000000u) // LQ and SQ
             {
-                uint mask = (lower >> 21) & 15;
-                int ft = (int)(lower >> 16) & 31, fs = (int)(lower >> 11) & 31;
-                int offset = (int)(lower << 21) >> 21;
-                if ((lower & 0x02000000u) == 0)
-                {
-                    int addr = (Vi[fs & 15] + offset) & 1023;
-                    WriteVf(ft, Vector128.Load((float*)(_dataMem + addr * 16)), mask);
-                }
-                else
-                {
-                    int addr = (Vi[ft & 15] + offset) & 1023;
-                    StoreVf(_dataMem + addr * 16, Vf[fs], mask);
-                }
+                ExecuteQuad(lower);
             }
             else if (lower != 0x8000033C) // MOVE vf0, vf0
             {
@@ -118,6 +122,7 @@ public sealed unsafe class Vu1Unit
                     Pc = pc;
                     MicroInstructionsExecuted = initialCount + executed;
                     ExecuteXgKick(Vi[(lower >> 11) & 15]);
+                    entry = jit;
                 }
                 else
                     branchTarget = ExecuteLower(lower, nextPc);
@@ -128,6 +133,7 @@ public sealed unsafe class Vu1Unit
             pc = successor;
             if (endPending) { ended = true; break; }
             endPending = eBit;
+            if (eBit || branchTarget != NoBranch) entry = false;
         }
         Pc = pc; // MSCNT resumes after the E delay pair.
         MicroInstructionsExecuted = initialCount + executed;
@@ -260,6 +266,37 @@ public sealed unsafe class Vu1Unit
         }
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void ExecuteQuad(uint lower)
+    {
+        uint mask = (lower >> 21) & 15;
+        int ft = (int)(lower >> 16) & 31, fs = (int)(lower >> 11) & 31;
+        int offset = (int)(lower << 21) >> 21;
+        if ((lower & 0x02000000u) == 0)
+        {
+            int addr = (Vi[fs & 15] + offset) & 1023;
+            WriteVf(ft, Vector128.Load((float*)(_dataMem + addr * 16)), mask);
+        }
+        else
+        {
+            int addr = (Vi[ft & 15] + offset) & 1023;
+            StoreVf(_dataMem + addr * 16, Vf[fs], mask);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void ExecuteIncrement(uint lower)
+    {
+        int fs = (int)(lower >> 11) & 31, ft = (int)(lower >> 16) & 31;
+        uint mask = (lower >> 21) & 15;
+        bool load = (lower & 1) == 0;
+        int index = (load ? fs : ft) & 15;
+        byte* address = _dataMem + (Vi[index] & 1023) * 16;
+        if (load) WriteVf(ft, Vector128.Load((float*)address), mask);
+        else StoreVf(address, Vf[fs], mask);
+        Vi[index]++;
+    }
+
     private uint ExecuteLower(uint lower, uint nextPc)
     {
         uint op = lower >> 25;
@@ -378,19 +415,9 @@ public sealed unsafe class Vu1Unit
                                 StoreVf(_dataMem + (Vi[ft & 15] & 1023) * 16, Vf[fs], dest);
                                 break;
                             case 0x34: // LQI
-                            {
-                                uint addr = (uint)(Vi[fs & 15] * 16) & 0x3FF0u;
-                                WriteVf(ft, Vector128.Load((float*)(_dataMem + addr)), dest);
-                                Vi[fs & 15]++;
-                                break;
-                            }
                             case 0x35: // SQI
-                            {
-                                uint addr = (uint)(Vi[ft & 15] * 16) & 0x3FF0u;
-                                StoreVf(_dataMem + addr, Vf[fs], dest);
-                                Vi[ft & 15]++;
+                                ExecuteIncrement(lower);
                                 break;
-                            }
                             case 0x38: // DIV
                             {
                                 float num = Vf[fs].GetElement((int)((lower >> 21) & 3u));

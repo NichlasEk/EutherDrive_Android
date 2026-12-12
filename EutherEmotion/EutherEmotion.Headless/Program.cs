@@ -245,7 +245,7 @@ internal static class Program
                 Console.WriteLine($"    0x{kv.Key:X8}: {kv.Value} samples");
             var swGs = ps2.Gs as EutherEmotion.Core.Video.SoftwareGsRenderer;
             Console.WriteLine($"  GS CSR=0x{swGs?.Csr:X} IMR=0x{swGs?.Imr:X} SIGLBLID=0x{swGs?.SigLblId:X} Signals={swGs?.SignalCount} Finishes={swGs?.FinishCount}");
-            Console.WriteLine($"  VU1 pairs={ps2.Vu1.MicroInstructionsExecuted} limits={ps2.Vu1.StepLimitHits} tags={ps2.Vu1.GifTags} payloadQwords={ps2.Vu1.GifPayloadQwords}");
+            Console.WriteLine($"  VU1 pairs={ps2.Vu1.MicroInstructionsExecuted} compiled={ps2.Vu1.CompiledPairs} blocks={ps2.Vu1.BlocksGenerated} limits={ps2.Vu1.StepLimitHits} tags={ps2.Vu1.GifTags} payloadQwords={ps2.Vu1.GifPayloadQwords}");
             Console.WriteLine($"  VIF1: {ps2.Vif1.DebugState}");
             Console.WriteLine($"  GV_STATE: 499620=0x{ps2.Bus.Read32(0x499620):X} 499630=0x{ps2.Bus.Read64(0x499630):X} 499638=0x{ps2.Bus.Read64(0x499638):X} 499688=0x{ps2.Bus.Read32(0x499688):X} 4996D0=0x{ps2.Bus.Read32(0x4996D0):X} 4996D8=0x{ps2.Bus.Read32(0x4996D8):X}");
             Console.WriteLine("  Last EE Syscalls:");

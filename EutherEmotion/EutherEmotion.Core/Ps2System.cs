@@ -34,7 +34,12 @@ public sealed class Ps2System : IDisposable
     public IopBus IopBus { get; }
     public IopCpu Iop { get; }
 
-    public bool UseJit { get; set; } = true;
+    private bool _useJit = true;
+    public bool UseJit
+    {
+        get => _useJit;
+        set => _useJit = Vu1.UseJit = value;
+    }
 
     public bool HleElfMode { get; private set; }
     public bool IopEnabled { get; private set; }

@@ -520,6 +520,7 @@ internal static unsafe class Program
     {
         using var fast = new Core.Video.SoftwareGsRenderer(threaded: true);
         using var reference = new Core.Video.SoftwareGsRenderer();
+        foreach (bool positiveQ in new[] { false, true })
         foreach (uint psm in new uint[] { 0x13, 0x14 })
         foreach (uint zFormat in new uint[] { 2, 10 })
         foreach (uint texture in new uint[] { 0x3000, 0, 0x2000 })
@@ -535,6 +536,8 @@ internal static unsafe class Program
                 gs.WriteInternalRegister(6, texture | (2ul << 14) | ((ulong)psm << 20) |
                     (7ul << 26) | (7ul << 30) | (1ul << 34) | (0x3800ul << 37) |
                     (5ul << 56) | (1ul << 61));
+                if (positiveQ && zFormat == 10)
+                    gs.WriteInternalRegister(0x40, (383ul << 16) | (71ul << 32) | (320ul << 48));
                 gs.WriteInternalRegister(0, 0x1B);
                 void Vertex(int x, int y, float q, uint rgb, uint? depth = null)
                 {
@@ -548,15 +551,27 @@ internal static unsafe class Program
                 {
                     int size = i == 0 ? 320 : rng.Next(24, 230);
                     Vertex(0, 0, 1, 0xFFFFFF);
-                    Vertex(size, 0, -1, i == 0 ? 0xFFFFFFu : 0x1300AAu);
+                    Vertex(size, 0, positiveQ ? 0.5f : -1, i == 0 ? 0xFFFFFFu : 0x1300AAu);
                     Vertex(0, size, 1, i == 0 ? 0xFFFFFFu : 0xF38714u);
+                }
+                if (positiveQ)
+                {
+                    // Enough overdraw to exercise GPU depth writes even with top clipping.
+                    for (int i = 0; i < 3; i++)
+                    {
+                        Vertex(0, 0, 1, 0xC08030);
+                        Vertex(380, 0, 0.75f, 0xFF3050);
+                        Vertex(0, 320, 2, 0x3060FF);
+                    }
                 }
                 // Flat Z with high bits set and a zero-Q edge exercises the
                 // Z16 truncation and the projection fallback together.
                 Vertex(0, 0, 1, 0xD07060, 0x1234FFFF);
-                Vertex(256, 0, -1, 0x506070, 0x1234FFFF);
+                Vertex(256, 0, positiveQ ? 0.5f : -1, 0x506070, 0x1234FFFF);
                 Vertex(0, 256, 1, 0xFFE030, 0x1234FFFF);
             }
+            if (Environment.GetEnvironmentVariable("EUTHEREMOTION_REQUIRE_GPU") == "1")
+                AssertEq(fast.GpuBatchCount, positiveQ && texture == 0x3000 ? 1L : 0L, "GPU depth write eligibility");
             Assert(fast.Vram.SequenceEqual(reference.Vram), $"Indexed span PSM {psm:X}, Z {zFormat}, TEX {texture:X}");
         }
     }
@@ -780,6 +795,83 @@ internal static unsafe class Program
             vu.ExecuteMicro(0, 0, 0);
             AssertEq(vu.Vi[1], expected, $"Clip predicate {instruction:X8}");
         }
+    }
+
+    private static void TestVuCompiler()
+    {
+        using var compiled = new Ps2System();
+        using var reference = new Ps2System { UseJit = false };
+        const uint code = 0x11008000;
+        const uint nop = 0x2FF;
+        void Pair(int slot, uint lower, uint upper = nop)
+        {
+            foreach (var system in new[] { compiled, reference })
+            {
+                system.Bus.Write32(code + (uint)slot * 8, lower);
+                system.Bus.Write32(code + (uint)slot * 8 + 4, upper);
+            }
+        }
+        Pair(0, 0x10010005); // IADDIU vi1,vi0,5
+        Pair(1, 0x3F800000, 0x800002FF); // I = 1
+        Pair(2, 0x03E10800, 0x01E00062); // ADDi vf1,vf0 followed by SQ
+        Pair(3, 0x01E20800); // LQ vf2,0(vi1)
+        Pair(4, 0x81E10B7D); // SQI
+        Pair(5, 0x81E30B7C); // LQI
+        Pair(6, 0x10000003); // discarded write to vi0
+        Pair(7, 0x40000002); // branch to 10
+        Pair(8, 0x10040009); // delay
+        Pair(9, 0x1004000A); // skipped
+        Pair(10, 0x8000033C, 0x400002FF);
+        Pair(11, 0x10050002);
+        void Compare(int budget)
+        {
+            var a = compiled.Vu1;
+            var b = reference.Vu1;
+            a.ExecuteMicro(0, 0, 0, budget);
+            b.ExecuteMicro(0, 0, 0, budget);
+            Assert(a.Vi.AsSpan().SequenceEqual(b.Vi) && a.Vf.AsSpan().SequenceEqual(b.Vf), "VU JIT registers");
+            Assert(compiled.Bus.Read128(0x1100C050) == reference.Bus.Read128(0x1100C050), "VU JIT store");
+            AssertEq(a.Pc, b.Pc, "VU JIT PC");
+            AssertEq(a.MicroInstructionsExecuted, b.MicroInstructionsExecuted, "VU JIT pair count");
+            AssertEq(a.StepLimitHits, b.StepLimitHits, "VU JIT limit");
+            AssertEq(a.I, b.I, "VU JIT immediate");
+        }
+        for (int i = 0; i < 160; i++) Compare(11);
+        AssertEq(reference.Vu1.CompiledPairs, 0L, "Interpreter-only mode");
+        if (System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeCompiled && BitConverter.IsLittleEndian)
+            Assert(compiled.Vu1.CompiledPairs > 0, "Warm block used");
+        foreach (int budget in new[] { 3, 7, 8, 9, 10, 11 }) Compare(budget);
+        Pair(6, 0x10060007); // overwrite in the middle of a cached block
+        Compare(11);
+        AssertEq(compiled.Vu1.Vi[6], (ushort)7, "Microcode replacement visible immediately");
+        for (int i = 0; i < 140; i++) Compare(11);
+        Pair(7, 0x52000002); // IBNE vi0,vi0 falls through
+        for (int i = 0; i < 140; i++) Compare(12);
+        AssertEq(compiled.Vu1.Vi[4], (ushort)10, "Untaken branch reaches fallthrough");
+        Pair(2, 0x8000033C, 0x400002FF);
+        Compare(11);
+        AssertEq(compiled.Vu1.Pc, 32u, "Replacement E-bit takes effect");
+        // XGKICK must expose the exact PC and count even after a compiled prefix.
+        Pair(2, 0x8000033C);
+        Pair(7, 0x800006FC);
+        compiled.Bus.Write128(0x1100C000, Vector128.Create(1ul | (1ul << 15) | (1ul << 60), 0xEul).AsUInt32());
+        compiled.Bus.Write128(0x1100C010, Vector128.Create(0ul, 0x61ul).AsUInt32());
+        var gs = (Core.Video.SoftwareGsRenderer)compiled.Gs;
+        gs.WritePrivilegedRegister(0x12001010, 0);
+        long observed = -1;
+        gs.OnGsIrq = () =>
+        {
+            AssertEq(compiled.Vu1.Pc, 56u, "Callback PC after compiled prefix");
+            observed = compiled.Vu1.MicroInstructionsExecuted;
+        };
+        for (int i = 0; i < 140; i++)
+        {
+            long before = compiled.Vu1.MicroInstructionsExecuted;
+            compiled.Vu1.ExecuteMicro(0, 0, 0, 12);
+            AssertEq(observed, before + 7, "Callback count after compiled prefix");
+        }
+        compiled.Vu1.Reset();
+        AssertEq(compiled.Vu1.BlocksGenerated, 0, "Reset clears compiled blocks");
     }
 
     private static void TestVuMemoryWrap()
@@ -1093,6 +1185,7 @@ internal static unsafe class Program
         Run("GIF PACKED XYZF2 keeps Y independent of Z", TestGifPackedXyzf);
         Run("GIF PACKED 128-bit RGBAQ & XYZ2 unpacking", TestGifPackedMode);
         Run("VIF1 packed vectors, skip, fill and mask", TestVifUnpack);
+        Run("VU1 compiled pairs, delay budget and code replacement", TestVuCompiler);
         Run("VU1 wrapped SQ and masked LQ at step limit", TestVuMemoryWrap);
         Run("VU1 all destination masks for VF, ACC and SQ", TestVuMasks);
         Run("VU1 clipping history, FCGET and masked bounds", TestVuClip);

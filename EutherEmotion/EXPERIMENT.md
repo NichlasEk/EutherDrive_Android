@@ -1018,3 +1018,80 @@ GPU-grupper, samma 38 bildstickprov, ljud och XGKICK-räknare.
 Menyspåret och det tidiga GS-spåret stämde också för hela VRAM och
 slutminnet. Spridningen mellan körningarna gör att grafikprovet ger
 säkrare stöd för en tidsvinst än de enskilda mätningarna av hela spelet.
+
+## 2026-12-12 – Adaptiv VU1-kompilering och skrivbart Z16 i OpenCL
+
+VU1 räknar anrop till varje startadress. Efter 128 träffar kan ett
+block med 4–32 instruktionspar kompileras till en .NET DynamicMethod.
+Minnesoperationer får konstanta operander och tomma instruktioner kan
+utelämnas. Övriga beräkningar använder samma funktioner som tolken.
+En avslutande gren lämnar sitt mål till tolken. E-biten, fördröjda hopp
+och XGKICK hanteras där så att GIF-avbrott ser rätt PC och antal par.
+
+EE och VIF kan byta mikrokod. Därför jämförs hela blocket bytevis med
+aktuellt kodminne innan det används, och blocket måste rymmas inom den
+återstående stegbudgeten. Högst 1 024 block genereras mellan återställningar.
+På plattformar utan stöd för dynamisk kompilering används tolken.
+`--no-jit` i EutherEmotion.Headless stänger av både EE- och VU1-kompilering.
+VU1-raden visar antalet kompilerade par och genererade block.
+
+I det syntetiska VU1-provet med 25,6 miljoner par per omgång sjönk
+mediantiden för tre varma omgångar från 376 till 268 ms med JIT.
+Registervärden och räknare i provet stämde överens.
+
+OpenCL kan nu rita PSMT4 och PSMT8 med interpolerad RGB, modulerad
+texturfärg och skrivbart Z16 eller Z16S. För detta krävs bland annat
+GEQUAL, alfa 128 vid hörnen och avstängd blandning. Transparenta texlar
+lämnar djupet orört. Varje pixel behåller sitt senaste godkända djup
+under hela gruppen. Bildyta och djup publiceras tillsammans först när
+båda återläsningarna har lyckats. Hela sidrader ovanför gruppens första
+skärmrad undantas från överföringarna.
+
+### Gradius V med OpenCL på RTX 4090
+
+Samma inmatning via Ps2Adapter under 3 800 bildrutor på Linux x64 utan
+öppet fönster. Första raden är föregående omtest med 7233f6ad. Varje
+rad avser en körning.
+
+| Version | Bildruta 2 001–2 500 | Bildruta 3 401–3 700 | Totalt | GPU-grupper |
+| --- | ---: | ---: | ---: | ---: |
+| 7233f6ad | 15,39 s (32,5/s) | 14,34 s (20,9/s) | 110,63 s | 942 |
+| VU1-JIT med tidigare OpenCL | 14,13 s (35,4/s) | 13,62 s (22,0/s) | 106,03 s | 942 |
+| VU1-JIT med skrivbart Z16 från 65 536 pixlar | 14,80 s (33,8/s) | 14,61 s (20,5/s) | 109,38 s | 3 103 |
+| VU1-JIT med skrivbart Z16 från 131 072 pixlar | 14,55 s (34,4/s) | 14,26 s (21,0/s) | 110,20 s | 1 316 |
+
+Alla tre nya versioner körde 836 911 209 av 962 144 169 par i 57
+kompilerade block (87,0 procent) utan träff på steggränsen. Alla 38
+bildstickprov matchade bytevis. SHA-256 för hela PCM-strömmen uppdelad
+i 100-bildsintervall och räknarna för XGKICK matchade också. Skillnaden
+mellan två enskilda körningar kan påverkas av annan belastning.
+
+### Val av gräns för skrivbart djup
+
+Jag jämförde ritningen separat med det sena GS-spåret i ordningen
+tidigare OpenCL, utökat, utökat, tidigare. Varje process ritade tre
+omgångar om 70 bildrutor. Alla tolv körningar matchade kontrollsumman
+för hela VRAM och slutminnet. Medianen av de fyra varma omgångarna
+var 2 004 ms med 140 GPU-grupper och 2 139 ms med 286 GPU-grupper.
+Gränsen på 65 536 uppskattade pixlar var alltså för låg för skrivbart
+djup på den här sekvensen. Den extra återläsningen av djupytan kostar
+tid även när få pixlar ändras.
+
+Slutversionen kräver minst 131 072 uppskattade pixlar för skrivbart
+djup. Gränsen är en försiktig avvägning utifrån de testade grupperna.
+Den exakta brytpunkten för olika grafikkort är okänd. Större grupper
+testas med syntetiska överlappande trianglar för både PSMT4 och PSMT8,
+med och utan bortklippta sidrader.
+
+Med den högre gränsen gick 140 grupper till GPU:n i det sena spåret.
+Alla tre GS-spår om 70 bildrutor matchade tidigare VRAM-kontrollsummor
+och slutminne. I hela spelet gav ändringen ingen säker total tidsvinst.
+CPU är fortsatt standard för GS.
+
+63 av 63 tester passerade med standardval, GPU-krav, två processorer
+utan SIMD samt dold OpenCL-drivrutin. Testerna jämför bland annat
+kompilerad VU1 med tolk vid kodbyte, hopp, stegbudget och GIF-avbrott.
+PS2-lösningen byggde utan varningar eller fel. Slutligt inkrementellt
+UI-bygge hade noll fel och en NU1902-varning för SharpCompress 0.36.0.
+SHA-256 för PS2-kärnan i UI matchade slutprovet. Ingen ny körning i
+öppet fönster eller på Android ingår.
