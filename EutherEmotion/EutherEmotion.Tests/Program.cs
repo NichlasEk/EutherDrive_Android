@@ -343,6 +343,48 @@ internal static unsafe class Program
         Assert(fast.Vram.SequenceEqual(reference.Vram), "Packed pixel pairs, clipping, wrap and masks");
     }
 
+    private static void TestIndexedTiles()
+    {
+        using var fast = new Core.Video.SoftwareGsRenderer(threaded: true);
+        using var reference = new Core.Video.SoftwareGsRenderer();
+        foreach (uint texture in new uint[] { 0x3000, 0 }) // separate and overlapping destination
+        foreach (int width in new[] { 64, 65, 255, 256, 257 })
+        {
+            foreach (var gs in new[] { fast, reference })
+            {
+                gs.Reset();
+                new Random(647).NextBytes(gs.Vram);
+                gs.WriteInternalRegister(0x40, (width < 255 ? 7ul : 0ul) | (310ul << 16) | (3ul << 32) | (80ul << 48));
+                gs.WriteInternalRegister(0x4E, 1ul << 32);
+                // Unsigned alpha > 0 and != 0 select identical pixels via different paths.
+                gs.WriteInternalRegister(0x47, gs == fast ? 0x3000Dul : 0x3000Ful);
+                gs.WriteInternalRegister(0, 0x5C);
+                for (int flip = 0; flip < 4; flip++)
+                {
+                    uint mask = flip == 0 ? 0 : 0xFF001120u;
+                    gs.WriteInternalRegister(0x4C, (5ul << 16) | ((ulong)mask << 32));
+                    gs.WriteInternalRegister(6, texture | (2ul << 14) | (0x14ul << 20) |
+                        (6ul << 26) | (7ul << 30) | ((ulong)flip << 34) | (0x3800ul << 37) |
+                        (5ul << 56) | (1ul << 61));
+                    void Vertex(int x, int y)
+                    {
+                        float s = (x > 0) ^ ((flip & 1) != 0) ? 1 : 0;
+                        float t = (y > 0) ^ ((flip & 2) != 0) ? 1 : 0;
+                        gs.WriteInternalRegister(2, BitConverter.SingleToUInt32Bits(s) |
+                            ((ulong)BitConverter.SingleToUInt32Bits(t) << 32));
+                        gs.WriteInternalRegister(1, 0x3F8000009FC47301ul);
+                        gs.WriteInternalRegister(5, (uint)((x << 4) | (y << 20)));
+                    }
+                    Vertex(0, 0);
+                    Vertex(width, 0);
+                    Vertex(0, 65);
+                    Vertex(width, 65);
+                }
+            }
+            Assert(fast.Vram.SequenceEqual(reference.Vram), $"Indexed tile width {width}, TEX {texture:X}");
+        }
+    }
+
     private static void TestIndexedSpans()
     {
         using var fast = new Core.Video.SoftwareGsRenderer(threaded: true);
@@ -746,10 +788,16 @@ internal static unsafe class Program
         gs.WritePrivilegedRegister(0x12000070, fb | (7ul << 32));
         var scalar = gs.GetFrameBufferBgra32(out _, out int height, out int stride).ToArray();
         gs.WritePrivilegedRegister(0x12000070, fb | (8ul << 32));
-        var aligned = gs.GetFrameBufferBgra32(out _, out _, out _);
+        var aligned = gs.GetFrameBufferBgra32(out _, out _, out _).ToArray();
+        gs.WritePrivilegedRegister(0x12000070, fb | (9ul << 32));
+        var right = gs.GetFrameBufferBgra32(out _, out _, out _);
         for (int y = 0; y < height; y++)
-            Assert(aligned.Slice(y * stride, stride - 4).SequenceEqual(
+        {
+            Assert(aligned.AsSpan(y * stride, stride - 4).SequenceEqual(
                 scalar.AsSpan(y * stride + 4, stride - 4)), $"Scanout row {y}");
+            Assert(aligned.AsSpan(y * stride + stride - 4, 4).SequenceEqual(
+                right.Slice(y * stride + stride - 8, 4)), $"Last pixel of scanout row {y}");
+        }
     }
 
     private static void TestGsLayout()
@@ -800,6 +848,7 @@ internal static unsafe class Program
         Run("GS threaded command ordering, IRQ, reset and shutdown", TestGsQueue);
         Run("GS depth blocks and alias fallback", TestGsDepthBlocks);
         Run("GS solid blend spans match scalar pixels", TestSolidBlendSpans);
+        Run("GS indexed tiles match general rasterizer", TestIndexedTiles);
         Run("GS indexed spans match general rasterizer", TestIndexedSpans);
         Run("GS source alpha matches channel arithmetic", TestGsBlend);
         Run("GS aligned block fills match individual pixels", TestGsBlockFill);

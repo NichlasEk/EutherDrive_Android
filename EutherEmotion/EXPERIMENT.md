@@ -590,3 +590,59 @@ I båda slutproven matchade samtliga 25 BGRA-bilder, ljudmätvärden och
 XGKICK-räknare den tidigare versionen. Tiderna är ungefärliga och
 avser adaptern på Linux x64 utan öppet UI-fönster. Presentation och
 ljudkvalitet på en fysisk Android-enhet har inte kontrollerats.
+
+## 2026-12-12 – Palettgrafik och bildutläsning i Gradius V
+
+Jag mätte väntan i `Flush()` separat från `GetFrameBuffer()` i
+adaptersekvensen ovan. Mellan bildruta 501 och 1 000 tog väntan på
+GS-kön över 10 s i `0bee7f7e`. I menyn ritas många rätvinkliga
+trianglar med 4-bitars palett, konstant färg och Q=1.
+
+### Ändringar och kontroller
+
+- För skärmaxelparallella texturrutor med S och T i hörnen 0 eller 1
+  beräknas U per kolumn, V per rad och färgen för de 16 palettvärdena
+  per triangel eller radband. Texturindex läses i ritordning så att
+  överlappande ytor fungerar. Den allmänna vägen hanterar bland annat
+  perspektiv, djupskrivningar och utsnitt bredare än 256 pixlar.
+- Den vanliga källalfablandningen kan kompileras direkt i pixelloopen.
+  Övriga blandningslägen behåller den generella beräkningen.
+- Vid utläsning av justerade PSMCT32-block byter SSSE3 plats på rött
+  och blått med en bytepermutation. JIT-utskriften visade två
+  `vpshufb` per åtta pixlar. Övriga processorer har kvar reservvägen.
+- En ren Release-kopia klarade 55/55 tester med standardinställningar,
+  med `DOTNET_EnableSSSE3=0` samt med `DOTNET_EnableHWIntrinsic=0`
+  och två logiska processorer. Testerna jämför bland annat spegling,
+  klippning, palettval, skrivmask och överlapp med den allmänna
+  renderingen. Bildutläsningen jämförs även vid sista pixeln på varje rad.
+
+### Mätningar på Linux x64
+
+Samma lokala GS-metod som ovan användes för bildruta 721–790.
+Tre trådade körningar med 10 360 primitiver gav en median på 1 548 ms
+före och 696 ms efter ändringen. Slutminnet stämde och SHA-256 över
+alla 70 VRAM-bilder var i båda fallen
+`EA7E820EB7A5D4EBCD08E14EFC90F58E49452737A645DF992659BACD0DF74070`.
+Även spåret med 372 052 primitiver på första banan behöll kontrollsumman
+och samma slutminne.
+
+| Mätning i Ps2Adapter | 0bee7f7e | Ny version |
+| --- | ---: | ---: |
+| Hela körningen, 2 500 bildrutor | 87,46 s | 75,36 s |
+| Bildutläsning totalt | 5,88 s | 1,09 s |
+| Väntan på GS, bildruta 501–1 000 | 10,67 s | 4,94 s |
+| Första banan, bildruta 2 001–2 500 | 22,70 s | 20,07 s |
+
+Alla 25 BGRA-stickprov matchade bytevis. SHA-256 över PCM-ljudet
+stämde för samtliga 25 intervall om 100 bildrutor. Även XGKICK-talen
+stämde. Tiderna är enskilda mätningar med varierande bakgrundslast.
+Baslinjen kördes med perf och en tidigare separat mätning av samma
+version tog 20,18 s på första banan. Hastigheten under spel ligger
+alltså fortfarande runt 25 bildrutor/s. Öppet UI och fysisk Android
+ingick inte i dessa mätningar.
+
+Långprovet med fast klocka och 16 miljarder instruktioner gav samma
+tio bilder som `0bee7f7e` vid 7–16 miljarder instruktioner, med
+2 350 283 XGKICK, 9 734 825 GS-primitiver och Halted=0. Körningen
+tog 114,51 s mot tidigare 106,09 s och överlappade UI-bygget och
+andra tester. UI-byggets PS2-kärna matchade adapterprovets SHA-256.

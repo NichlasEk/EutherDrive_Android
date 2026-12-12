@@ -1,3 +1,4 @@
+using System.Runtime.Intrinsics.X86;
 using System.Runtime.Intrinsics;
 using System.Buffers.Binary;
 using System.Numerics;
@@ -870,7 +871,22 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         return BinaryPrimitives.ReadUInt32LittleEndian(_vram.AsSpan((int)byteOff, 4));
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private uint BlendAlpha(int ctx, uint dst, uint src)
+    {
+        // Common (Cs - Cd) * As + Cd. With As in [0,128] the result
+        // stays in range. Compute red and blue in parallel without carries.
+        uint alpha = src >> 24;
+        if ((byte)_alphaReg[ctx] != 0x44 || alpha > 128)
+            return BlendGeneral(ctx, dst, src);
+        if (alpha == 128) return src;
+        const uint rb = 0x00FF00FF;
+        uint packed = ((src & rb) * alpha + (dst & rb) * (128 - alpha)) >> 7;
+        uint green = ((src & 0xFF00) * alpha + (dst & 0xFF00) * (128 - alpha)) >> 7;
+        return (src & 0xFF000000) | (packed & rb) | (green & 0xFF00);
+    }
+
+    private uint BlendGeneral(int ctx, uint dst, uint src)
     {
         ulong alphaReg = _alphaReg[ctx];
         int aSel = (int)(alphaReg & 3ul);
@@ -888,17 +904,6 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         int dg = (int)((dst >> 8) & 0xFFu);
         int db = (int)((dst >> 16) & 0xFFu);
         int da = (int)((dst >> 24) & 0xFFu);
-
-        // Common (Cs - Cd) * As + Cd. With As in [0,128] the result
-        // stays in range. Compute red and blue in parallel without carries.
-        if ((byte)alphaReg == 0x44 && sa <= 128)
-        {
-            if (sa == 128) return src;
-            const uint redBlueMask = 0x00FF00FF;
-            uint packed = ((src & redBlueMask) * (uint)sa + (dst & redBlueMask) * (uint)(128 - sa)) >> 7;
-            int green = (sg * sa + dg * (128 - sa)) >> 7;
-            return (src & 0xFF000000) | (packed & redBlueMask) | (uint)(green << 8);
-        }
 
         int cVal = cSel switch
         {
@@ -1082,6 +1087,33 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         if (x == end) CommitColor32(ctx, start, stride, x, y, color, true, mask);
     }
 
+    // In a screen-aligned tile each S endpoint has one X and each T
+    // endpoint one Y. For Q=1 and binary ST the covered edge sums are
+    // exact floats up to area 2^24. Cancelling the common edge length
+    // before division therefore gives the same rounded coordinate.
+    private static bool TileAxis(int a, int b, int c, float s, float t, float u, out int start, out int size)
+    {
+        start = s == 0 ? a : t == 0 ? b : c;
+        int end = s == 1 ? a : t == 1 ? b : c;
+        size = end - start;
+        return size != 0 && (s == 0 && a == start || s == 1 && a == end)
+            && (t == 0 && b == start || t == 1 && b == end)
+            && (u == 0 && c == start || u == 1 && c == end);
+    }
+
+    private void DrawTileSpan(int ctx, ReadOnlySpan<uint> palette, ReadOnlySpan<int> columns,
+        int x, int y, int v)
+    {
+        int width = _fbWidth[ctx], stride = _texBufWidth[ctx];
+        uint fb = _fbBase[ctx], mask = _fbMask[ctx], texBase = _texBase[ctx];
+        foreach (int u in columns)
+        {
+            uint src = palette[ReadVramPixel4(texBase, stride, u, v)];
+            if (src >= 0x01000000) CommitColor32(ctx, fb, width, x, y, src, true, mask);
+            x++;
+        }
+    }
+
     // Perspective-correct indexed MODULATE, opaque vertex alpha and Z16
     // GEQUAL. Alpha failure is KEEP, so a failed depth test can reject the
     // pixel before any texture read. Delay both writes until after sampling
@@ -1191,6 +1223,24 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         bool solidBlend = flatColor && !textured && alphaBlend && v2.A <= 128 &&
             (byte)_alphaReg[ctx] == 0x44 && _fbPsm[ctx] == 0 && _testReg[ctx] == 0x3000D &&
             _zbufMask[ctx] && BitConverter.IsLittleEndian;
+        int x0 = 0, y0 = 0, tileWidth = 0, tileHeight = 0;
+        bool tile = indexed && fourBit && flatColor && !useUv && alphaBlend && _fbPsm[ctx] == 0 &&
+            _testReg[ctx] == 0x3000D && _zbufMask[ctx] && maxX - minX < 256 && area <= (1 << 24) &&
+            v0.Q == 1 && v1.Q == 1 && v2.Q == 1 &&
+            TileAxis(v0.X, v1.X, v2.X, v0.S, v1.S, v2.S, out x0, out tileWidth) &&
+            TileAxis(v0.Y, v1.Y, v2.Y, v0.T, v1.T, v2.T, out y0, out tileHeight);
+        Span<uint> palette = stackalloc uint[16];
+        Span<int> columns = stackalloc int[tile ? maxX - minX + 1 : 0];
+        if (tile)
+        {
+            // TEX0 snapshots the CLUT. Shade it once but read texels live
+            // because the texture and destination may share VRAM.
+            for (int i = 0; i < palette.Length; i++)
+                palette[i] = ApplyTextureFunction(ctx, _clutCache[(paletteBase + i) & 255], v2.R, v2.G, v2.B, v2.A);
+            int tw = _texWidth[ctx];
+            for (int i = 0; i < columns.Length; i++)
+                columns[i] = Math.Min((int)((float)(minX + i - x0) / tileWidth * tw), tw - 1);
+        }
         for (int y = minY; y <= maxY; y++, row0 += dy0, row1 += dy1)
         {
             int e0 = row0, e1 = row1, e2 = (int)area - e0 - e1;
@@ -1202,6 +1252,13 @@ public sealed class SoftwareGsRenderer : IGsRenderer
             if (solidBlend)
             {
                 BlendSolidSpan(ctx, baseAddr, width, minX + first, minX + last, y, color);
+                continue;
+            }
+            if (tile)
+            {
+                int th = _texHeight[ctx];
+                int v = Math.Min((int)((float)(y - y0) / tileHeight * th), th - 1);
+                DrawTileSpan(ctx, palette, columns.Slice(first, last - first + 1), minX + first, y, v);
                 continue;
             }
             e0 += first * dx0;
@@ -1536,6 +1593,10 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         return _frameBuffer;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static Vector128<byte> SwapRedBlue(Vector128<byte> pixels, Vector128<byte> mask) =>
+        Ssse3.IsSupported ? Ssse3.Shuffle(pixels, mask) : Vector128.Shuffle(pixels, mask);
+
     private void ScanoutBlocks(uint start, int stride, int left, int top, int srcHeight)
     {
         // A PSMCT32 block stores each row as four pairs 16 bytes apart.
@@ -1554,8 +1615,8 @@ public sealed class SoftwareGsRenderer : IGsRenderer
                 int i = (int)(GsLayout.Address(start, stride, left + x, sy) >> 3);
                 var lo = Vector128.Create(pairs[i], pairs[i + 2]);
                 var hi = Vector128.Create(pairs[i + 4], pairs[i + 6]);
-                output[dst++] = Vector128.Shuffle(lo.AsByte(), shuffle).AsUInt32() | alpha;
-                output[dst++] = Vector128.Shuffle(hi.AsByte(), shuffle).AsUInt32() | alpha;
+                output[dst++] = SwapRedBlue(lo.AsByte(), shuffle).AsUInt32() | alpha;
+                output[dst++] = SwapRedBlue(hi.AsByte(), shuffle).AsUInt32() | alpha;
             }
         }
     }
