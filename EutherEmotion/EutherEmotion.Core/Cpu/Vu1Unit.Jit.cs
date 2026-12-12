@@ -185,12 +185,12 @@ public sealed unsafe partial class Vu1Unit
             il.Emit(OpCodes.Call, ((Action<uint, Vec, int, uint>)ConvertVector).Method);
             return true;
         }
-        if (acc && op is not (<= 11 or >= 0x18 and <= 0x1B or 0x28 or 0x2A)) return false;
+        if (acc && op is not (<= 15 or >= 0x18 and <= 0x1B or 0x28 or 0x2A or 0x2C)) return false;
         Func<Vec, Vec, Vec>? operation = op switch
         {
             <= 3 or 0x20 or 0x22 or 0x28 => Vector128.Add,
             <= 7 or 0x2C => Vector128.Subtract,
-            <= 11 or >= 0x18 and <= 0x1C or 0x1E or 0x29 or 0x2A => Vector128.Multiply,
+            <= 15 or >= 0x18 and <= 0x1C or 0x1E or 0x29 or 0x2A or 0x2D => Vector128.Multiply,
             >= 0x10 and <= 0x13 or 0x1D or 0x2B => Vector128.Max,
             >= 0x14 and <= 0x17 or 0x1F or 0x2F => Vector128.Min,
             _ => null
@@ -200,7 +200,8 @@ public sealed unsafe partial class Vu1Unit
         bool multiplyAdd = op is >= 8 and <= 11 or 0x29;
         il.Emit(OpCodes.Ldarg_0);
         if (!acc) il.Emit(OpCodes.Ldc_I4, fd);
-        if (multiplyAdd) Load(nameof(Acc));
+        bool multiplySubtract = op is >= 12 and <= 15 or 0x2D;
+        if (multiplyAdd || multiplySubtract) Load(nameof(Acc));
         Register(fs);
         if (op < 0x1C)
         {
@@ -212,6 +213,7 @@ public sealed unsafe partial class Vu1Unit
         else Register(ft);
         if (op < 0x28) il.Emit(OpCodes.Call, ((Func<float, Vec>)Vector128.Create).Method);
         il.Emit(OpCodes.Call, operation.Method);
+        if (multiplySubtract) il.Emit(OpCodes.Call, ((Func<Vec, Vec, Vec>)Vector128.Subtract).Method);
         if (multiplyAdd) il.Emit(OpCodes.Call, ((Func<Vec, Vec, Vec>)Vector128.Add).Method);
         il.Emit(OpCodes.Ldc_I4, mask);
         il.Emit(OpCodes.Call, acc ? ((Action<Vec, uint>)WriteAcc).Method : ((Action<int, Vec, uint>)WriteVf).Method);

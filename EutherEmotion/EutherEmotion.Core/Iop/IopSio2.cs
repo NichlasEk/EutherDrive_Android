@@ -25,6 +25,8 @@ public sealed class IopSio2
     private bool _configMode;
     private bool _analogMode = true;
 
+    private bool _pressureMode;
+
     public bool HasOutput => _fifoOut.Count > 0;
     public Action? OnTransferComplete { get; set; }
     public Action<string>? Log { get; set; }
@@ -50,6 +52,7 @@ public sealed class IopSio2
         _rx = _ry = _lx = _ly = 0x80;
         _configMode = false;
         _analogMode = true;
+        _pressureMode = false;
     }
 
     /// <summary>
@@ -179,7 +182,7 @@ public sealed class IopSio2
         if (port == 0 && deviceAddr == 0x01)
         {
             _recv1 = 0x1100u; // Connected!
-            byte modeId = _configMode ? (byte)0xF3 : (_analogMode ? (byte)0x73 : (byte)0x41);
+            byte modeId = _configMode ? (byte)0xF3 : _pressureMode ? (byte)0x79 : _analogMode ? (byte)0x73 : (byte)0x41;
             byte[] reply = new byte[input.Length];
             Array.Fill(reply, (byte)0xFF);
             reply[0] = 0xFF;
@@ -188,6 +191,23 @@ public sealed class IopSio2
 
             switch (cmd)
             {
+                case 0x41: // Query available buttons
+                    if (reply.Length >= 9)
+                    {
+                        ReadOnlySpan<byte> capabilities = _analogMode
+                            ? [0xFF, 0xFF, 3, 0, 0, 0x5A] : [0, 0, 0, 0, 0, 0];
+                        capabilities.CopyTo(reply.AsSpan(3));
+                    }
+                    break;
+                case 0x4F: // Select native pressure mode
+                    if (input.Length >= 9 && _configMode)
+                    {
+                        _analogMode = (input[3] & 1) != 0;
+                        _pressureMode = _analogMode && (input[3] & 2) != 0;
+                        reply.AsSpan(3, 5).Clear();
+                        reply[8] = 0x5A;
+                    }
+                    break;
                 case 0x42: // Read Data
                     if (reply.Length > 3) reply[3] = (byte)(_buttons & 0xFF);
                     if (reply.Length > 4) reply[4] = (byte)(_buttons >> 8);
@@ -195,6 +215,13 @@ public sealed class IopSio2
                     if (reply.Length > 6) reply[6] = _ry;
                     if (reply.Length > 7) reply[7] = _lx;
                     if (reply.Length > 8) reply[8] = _ly;
+                    if (_pressureMode)
+                    {
+                        // Right, left, up, down, face buttons, L1/R1, L2/R2.
+                        ReadOnlySpan<byte> bits = [5, 7, 4, 6, 12, 13, 14, 15, 10, 11, 8, 9];
+                        for (int i = 0; i < bits.Length && i + 9 < reply.Length; i++)
+                            reply[9 + i] = (_buttons & (1 << bits[i])) == 0 ? (byte)255 : (byte)0;
+                    }
                     break;
                 case 0x43: // Enter/Exit Config Mode
                     if (input.Length > 3) _configMode = input[3] != 0;
@@ -202,7 +229,12 @@ public sealed class IopSio2
                     if (reply.Length > 4) reply[4] = (byte)(_buttons >> 8);
                     break;
                 case 0x44: // Set Analog/Digital Mode
-                    if (input.Length > 3) _analogMode = input[3] != 0;
+                    if (input.Length > 3)
+                    {
+                        _analogMode = input[3] != 0;
+                        _pressureMode = false;
+                        reply.AsSpan(3).Clear();
+                    }
                     break;
                 case 0x45: // Query Model
                     if (reply.Length >= 9)
@@ -215,9 +247,25 @@ public sealed class IopSio2
                         reply[8] = 0x00;
                     }
                     break;
-                case 0x46:
-                case 0x47:
-                case 0x4C:
+                case 0x40: // Set pressure configuration
+                case 0x46: // Query actuator
+                case 0x47: // Query combination
+                case 0x4C: // Query mode table
+                {
+                    bool second = input.Length > 3 && input[3] == 1;
+                    ReadOnlySpan<byte> data = cmd switch
+                    {
+                        0x40 => [0, 0, 2, 0, 0, 0x5A],
+                        0x46 when second => [0, 0, 1, 1, 1, 0x14],
+                        0x46 => [0, 0, 1, 2, 0, 0x0A],
+                        0x47 => [0, 0, 2, 0, 1, 0],
+                        _ when second => [0, 0, 0, 7, 0, 0],
+                        _ => [0, 0, 0, 4, 0, 0]
+                    };
+                    if (reply.Length > 3)
+                        data[..Math.Min(data.Length, reply.Length - 3)].CopyTo(reply.AsSpan(3));
+                    break;
+                }
                 case 0x4D:
                     for (int i = 3; i < reply.Length; i++) reply[i] = 0x00;
                     break;

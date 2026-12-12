@@ -1634,6 +1634,7 @@ internal static unsafe class Program
         Run("SPU2 one audio period per RunFrame", TestSpuFrameClock);
         Run("SPU2 final ADPCM block and audio history", TestSpuHistory);
         Run("SPU2 48-voice PS-ADPCM decoder & stereo mixer", TestSpu2Adpcm);
+        Run("VU1 masked accumulator and multiply-subtract", TestVuSubtract);
         Run("SIO2 DualShock 2 Port 0 controller protocol", TestDualShock2Sio2);
         Run("EE JIT revalidates every word at the page boundary", TestJitShortCode);
         Run("EE JIT signed, likely, link and COP1 branches", TestJitConditionalBranches);
@@ -2179,6 +2180,31 @@ internal static unsafe class Program
         Assert(pcm[0] != 0 && pcm[1] != 0, "SPU2 decoded non-zero stereo PCM");
     }
 
+    private static void TestVuSubtract()
+    {
+        foreach (bool jit in new[] { false, true })
+        {
+            using var system = new Ps2System { UseJit = jit };
+            var vu = system.Vu1;
+            vu.Vf[1] = Vector128.Create(10f, 20f, 30f, 40f);
+            vu.Vf[2] = Vector128.Create(1f, 2f, 3f, 4f);
+            vu.Vf[3] = Vector128.Create(1f);
+            // SUBA, MSUBAw.xy, MSUBz, MSUB. The last two must preserve ACC.
+            uint[] ops = [0x01E20AFC, 0x018218FF, 0x01E2190E, 0x01E2196D, 0x400002FF, 0x2FF];
+            for (int i = 0; i < ops.Length; i++)
+            {
+                system.Bus.Write32(0x11008000u + (uint)i * 8, 0x8000033C);
+                system.Bus.Write32(0x11008004u + (uint)i * 8, ops[i]);
+            }
+            for (int i = 0; i < 160; i++) vu.ExecuteMicro(0, 0, 0, 6);
+            Assert(vu.Acc == Vector128.Create(5f, 14f, 27f, 36f), "Masked MSUBAw");
+            Assert(vu.Vf[4] == Vector128.Create(2f, 11f, 24f, 33f), "MSUBz broadcast");
+            Assert(vu.Vf[5] == Vector128.Create(4f, 12f, 24f, 32f), "MSUB vector");
+            if (jit && System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeCompiled && BitConverter.IsLittleEndian)
+                Assert(vu.CompiledPairs > 0, "Compiled subtraction block");
+        }
+    }
+
     private static void TestDualShock2Sio2()
     {
         using var ps2 = new Ps2System();
@@ -2203,6 +2229,30 @@ internal static unsafe class Program
         AssertEq(sio2.Read32(0x1F80_8264u), 0x5Au, "DS2 header");
         AssertEq(sio2.Read32(0x1F80_8264u), (uint)(0xFF & ~(1 << 3)), "DS2 Start pressed");
         AssertEq(sio2.Read32(0x1F80_8264u), (uint)(0xFF & ~(1 << 6)), "DS2 Cross pressed");
+
+        byte[] Transfer(byte command, byte parameter, int length = 9)
+        {
+            var bytes = new byte[length];
+            bytes[0] = 1;
+            bytes[1] = command;
+            bytes[3] = parameter;
+            foreach (byte value in bytes) sio2.Write32(0x1F80_8260, value);
+            sio2.Write32(0x1F80_8268, 1);
+            for (int i = 0; i < length; i++) bytes[i] = (byte)sio2.Read32(0x1F80_8264);
+            return bytes;
+        }
+        Transfer(0x43, 1);
+        AssertEq(Transfer(0x4C, 0)[6], (byte)4, "Digital mode table");
+        AssertEq(Transfer(0x4C, 1)[6], (byte)7, "Analog mode table");
+        AssertEq(Transfer(0x4F, 0xFF)[8], (byte)0x5A, "Native mode acknowledgement");
+        AssertEq(Transfer(0x40, 0)[8], (byte)0x5A, "Pressure configuration acknowledgement");
+        Transfer(0x43, 0);
+        var poll = Transfer(0x42, 0, 21);
+        AssertEq(poll[1], (byte)0x79, "Native mode ID");
+        AssertEq(poll[15], (byte)255, "Cross pressure");
+        AssertEq(poll[16], (byte)0, "Square released");
+        sio2.Reset();
+        AssertEq(Transfer(0x42, 0)[1], (byte)0x73, "Reset clears native mode");
     }
 
     private static void TestJitShortCode()

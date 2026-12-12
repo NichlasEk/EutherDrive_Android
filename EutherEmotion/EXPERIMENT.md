@@ -1847,3 +1847,24 @@ kontrollfält. Läsning på andra lagret har inte verifierats.
 Gradius V nådde 3 694 GS-primitiver och 242 läskommandon på 500
 bildrutor med CD-sektorer på 2 340 byte. Release gav 78 godkända
 tester och inga fel.
+
+## 2026-12-12 – God of War II, från färgfält till huvudmeny
+
+I bildruta 301 fick 694 texturerade hörn samma Z och många koordinater
+hamnade utanför bildytan. VU1-programmet använde bland annat MSUBz för
+att bygga transformationsmatrisen. Med MSUB, MSUBbc, MSUBAbc och SUBA i
+både tolk och JIT blev meddelandet om saknad DualShock 2 läsbart.
+
+SIO2 svarade med nollor på frågan om tillgängliga lägen. Efter svar för
+lägen och motorer gick spelet vidare till 0x4F och sedan 0x40. Med
+tryckläge och kvittens läser spelet 21 byte per kontrollfråga. Digitala
+knappar ger tryck 0 eller 255. Huvudmenyn syntes i både UI och separat
+körning. Vid bildruta 300 registrerades 1 912 962 primitiver, 87 779
+XGKICK och 429 skivläsningar. Ljudbufferten innehöll signal.
+
+Menybakgrunden är blockig. Bildruta 270 till 279 tog cirka 37 sekunder
+med samtidiga körningar. Varje steg gav 50 328 primitiver och 2 348
+XGKICK. Mät rasterisering och kontrollera projektion före optimering.
+Inget speltest efter menyn eller lyssningstest. Gradius V visade bild
+i ett kort startprov på 288 bildrutor. Release gav 79 godkända tester
+både med och utan hårdvaruintrinsics.

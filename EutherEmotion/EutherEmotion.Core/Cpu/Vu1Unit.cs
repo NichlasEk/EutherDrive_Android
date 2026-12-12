@@ -211,6 +211,9 @@ public sealed unsafe partial class Vu1Unit
             case 0x09: WriteVf(fd, Acc + s * Vector128.Create(t.GetElement(1)), dest); break;
             case 0x0A: WriteVf(fd, Acc + s * Vector128.Create(t.GetElement(2)), dest); break;
             case 0x0B: WriteVf(fd, Acc + s * Vector128.Create(t.GetElement(3)), dest); break;
+            case >= 0x0C and <= 0x0F: // MSUBbc
+                WriteVf(fd, Acc - s * Vector128.Create(t.GetElement((int)funct & 3)), dest);
+                break;
             case >= 0x10 and <= 0x13:
                 WriteVf(fd, Vector128.Max(s, Vector128.Create(t.GetElement((int)funct & 3))), dest);
                 break;
@@ -232,6 +235,7 @@ public sealed unsafe partial class Vu1Unit
             case 0x28: WriteVf(fd, s + t, dest); break;
             case 0x29: WriteVf(fd, Acc + s * t, dest); break;
             case 0x2A: WriteVf(fd, s * t, dest); break;
+            case 0x2D: WriteVf(fd, Acc - s * t, dest); break;
             case 0x2C: WriteVf(fd, s - t, dest); break;
             case 0x3C:
             case 0x3D:
@@ -261,6 +265,10 @@ public sealed unsafe partial class Vu1Unit
                     case 0x09: WriteAcc(Acc + s * Vector128.Create(t.GetElement(1)), dest); break; // MADDAy
                     case 0x0A: WriteAcc(Acc + s * Vector128.Create(t.GetElement(2)), dest); break; // MADDAz
                     case 0x0B: WriteAcc(Acc + s * Vector128.Create(t.GetElement(3)), dest); break; // MADDAw
+                    case >= 0x0C and <= 0x0F: // MSUBAbc
+                        WriteAcc(Acc - s * Vector128.Create(t.GetElement((int)op2 & 3)), dest);
+                        break;
+                    case 0x2C: WriteAcc(s - t, dest); break;
                     case 0x28: WriteAcc(s + t, dest); break;
                     case 0x2A: WriteAcc(s * t, dest); break;
                 }
