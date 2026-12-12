@@ -103,6 +103,7 @@ public sealed unsafe class IopBus
         return (ushort)(ReadMmio32(p & ~3u) >> (int)((p & 2u) * 8));
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public uint Read32(uint vaddr)
     {
         uint p = ToPhysical(vaddr);
@@ -137,6 +138,7 @@ public sealed unsafe class IopBus
         WriteMmio32(p & ~3u, value);
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Write32(uint vaddr, uint value)
     {
         uint p = ToPhysical(vaddr);

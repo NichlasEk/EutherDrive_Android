@@ -1756,3 +1756,76 @@ AVX och AVX2, två processorer utan hårdvaruintrinsics samt dold
 OpenCL-drivrutin. PS2-lösningen byggde utan varningar eller fel.
 UI byggde med 504 varningar och noll fel. Kärnans SHA-256 var
 identisk i UI, PS2-lösningen och det sista adapterprovet.
+
+## 2026-12-12 – Snabbare instruktionskörning i IOP
+
+I en separat instrumenterad körning av `5760d4aa` i Gradius V under
+bildruta 3 401–3 700 hanterade den befintliga vänteloopen 160 233 216
+IOP-instruktioner. Tolken körde resterande 24 086 784. Av dessa var
+3 994 859 LW, 3 795 529 SLL inklusive NOP, 2 706 746 SW, 2 298 036
+ADDIU och 1 945 469 ADDU.
+
+IOP-tolken håller nu vanliga minnesoperationer, heltalsoperationer
+och hopp i en mindre funktion som värdens JIT kan lägga direkt i
+körslingan. Övriga instruktioner går vidare till separat avkodning.
+En NOP går förbi avkodningen. Varje steg läser fortfarande aktuell
+instruktion och kontrollerar avbrott. Cacheisolering kontrolleras
+vid skrivning och samma buss hanterar RAM och minnesmappad I/O.
+
+### Isolerat IOP-prov
+
+En syntetisk loop med 12 ord körde en miljon intervall om 32 steg
+per mätning. Loopen använde bland annat LW, SW, ADDU, ADDIU,
+ANDI, BEQ och J med fördröjningsplatser. Release på logisk CPU 10
+med `DOTNET_TieredCompilation=0`. Ordningen var A, B, C, C, B, A.
+Tiden är medianen av de sista tre av fyra mätningar per process.
+Värdinstruktionerna enligt perf gäller en hel process inklusive
+start och alla fyra mätningar, sista processen för varje variant.
+
+| Variant | 32 miljoner steg | Värdinstruktioner, miljarder |
+| --- | ---: | ---: |
+| A, kontroll | 519,4 ms | 19,64 |
+| B, snabbare minne och enkla heltalsoperationer | 354,4 ms | 15,01 |
+| C, även hopp och registeraddition | 310,3 ms | 13,03 |
+
+PC, instruktionsräknare och de två skrivna orden matchade efter varje
+mätning. Tidsvinsten på cirka 40 procent gäller denna loop. I ett
+separat jämförelseprov med 1 024 genererade program om 256 ord och
+slumpfrö 53987 matchade SHA-256 över register, CPU-tillstånd vid
+intervallgränser och berört RAM mellan kontroll och slutbygge.
+
+Ett nytt enhetstest delar en instruktionsekvens vid alla elva möjliga
+gränser, testar ändrad cacheisolering inom ett intervall och aktiverar
+ett avbrott genom en skrivning till I_CTRL i fördröjningsplatsen.
+
+### Gradius V med OpenCL utan fönster
+
+Samma inmatning som tidigare i Ps2Adapter på Linux x64 med trådad
+GS och OpenCL. Först kördes kontrollen och slutbygget. Sedan kördes
+samma kärnfiler i omvänd ordning med `perf stat --no-inherit` för
+att räkna värdinstruktioner och CPU-tid på huvudtråden. Den mätningen
+omfattar hela processen från start, inklusive inläsning, men utesluter
+övriga trådar, däribland den separata GS-tråden.
+
+| Variant | 3 800 bildrutor | 2 001–2 500 | 3 401–3 700 |
+| --- | ---: | ---: | ---: |
+| Kontroll | 74,02 s | 52,0 bilder/s | 34,8 bilder/s |
+| Slutbygge | 74,21 s | 51,4 bilder/s | 32,9 bilder/s |
+| Slutbygge med perf | 73,80 s | 51,1 bilder/s | 33,9 bilder/s |
+| Kontroll med perf | 74,02 s | 51,4 bilder/s | 33,2 bilder/s |
+
+Huvudtråden körde 335,49 miljarder värdinstruktioner med ändringen
+mot 352,37 miljarder i kontrollen, en minskning med 4,8 procent.
+Uppmätt CPU-tid för tråden var 64,28 mot 64,72 s. Totaltiden i
+medeltal var 74,01 mot 74,02 s. Ingen tydlig FPS-vinst i spelet.
+
+Samtliga fyra körningar matchade alla 38 sparade BGRA-bilder och
+ljudhasharna för 38 block om 100 bildrutor från föregående slutprov.
+Båda slutproven körde 1 316 GPU-grupper och 962 144 169 VU1-par
+utan träff på steggränsen. Android och öppet fönster ingick inte.
+
+77 av 77 tester passerade med standardval, krav på GPU, avstängda
+AVX och AVX2, två processorer utan hårdvaruintrinsics samt dold
+OpenCL-drivrutin. PS2-lösningen byggde utan varningar eller fel.
+UI byggde med 504 varningar och noll fel. Kärnans SHA-256 var
+identisk i UI, PS2-lösningen och båda slutproven.

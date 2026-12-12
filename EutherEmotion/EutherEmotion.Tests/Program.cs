@@ -51,6 +51,77 @@ internal static unsafe class Program
             AssertEq(cpu.State.ReadGpr128(1).AsByte().GetElement(j), (byte)(j * 2), "PPACB low bytes");
     }
 
+    private static void TestIopBlockMemory()
+    {
+        using var ps2 = new Ps2System();
+        var cpu = ps2.Iop;
+        var bus = ps2.IopBus;
+        const uint entry = 0x80009000, data = 0x10000;
+        uint[] code =
+        [
+            EncodeI(15, 0, 8, 1),          // LUI r8,1
+            EncodeI(9, 0, 9, -1),          // ADDIU
+            EncodeI(0x2B, 8, 9, 4),        // SW
+            EncodeI(0x23, 8, 10, 4),       // LW
+            EncodeR(0, 10, 9, 11, 0, 33),  // ADDU
+            EncodeI(12, 11, 12, 255),      // ANDI
+            EncodeI(5, 12, 0, 2),          // BNE
+            EncodeI(9, 12, 12, -1),        // delay
+            EncodeI(9, 0, 13, 1),          // skipped
+            EncodeR(0, 31, 0, 0, 0, 8),    // JR
+            EncodeI(9, 0, 31, 0)           // delay changes target register
+        ];
+        for (int i = 0; i < code.Length; i++)
+            bus.Write32(entry + (uint)i * 4, code[i]);
+        for (int split = 0; split <= 10; split++)
+        {
+            cpu.Reset();
+            cpu.Pc = entry;
+            cpu.Gpr[31] = entry + 64;
+            bus.Write32(data + 4, 0);
+            cpu.RunBlock(split);
+            cpu.RunBlock(10 - split);
+            AssertEq(bus.Read32(data + 4), uint.MaxValue, "IOP RAM store");
+            AssertEq(cpu.Gpr[11], 0xFFFFFFFEu, "IOP wrapping sum");
+            AssertEq(cpu.Gpr[12], 253u, "IOP delay write");
+            AssertEq(cpu.Gpr[13], 0u, "IOP skipped instruction");
+            AssertEq(cpu.Pc, entry + 64, "IOP JR uses old target");
+            AssertEq(cpu.Gpr[31], 0u, "IOP JR delay slot");
+            AssertEq(cpu.InstructionsExecuted, 10ul, "IOP split budget");
+        }
+
+        // MTC0 toggles cache isolation within the same block.
+        cpu.Reset();
+        cpu.Pc = entry;
+        cpu.Gpr[8] = data;
+        cpu.Gpr[9] = 1u << 16;
+        bus.Write32(data, 7);
+        bus.Write32(entry, EncodeR(16, 4, 9, 12, 0, 0));
+        bus.Write32(entry + 4, EncodeI(0x2B, 8, 9, 0));
+        bus.Write32(entry + 8, EncodeR(16, 4, 0, 12, 0, 0));
+        bus.Write32(entry + 12, EncodeI(0x2B, 8, 9, 4));
+        cpu.RunBlock(4);
+        AssertEq(bus.Read32(data), 7u, "IOP isolated write suppressed");
+        AssertEq(bus.Read32(data + 4), 1u << 16, "IOP store after isolation");
+
+        // Enabling I_CTRL in the delay slot must raise IP2 before the target.
+        cpu.Reset();
+        cpu.Pc = entry;
+        cpu.Cop0[12] = 0x401;
+        cpu.Gpr[8] = 0x1F801078;
+        cpu.Gpr[9] = 1;
+        bus.ICtrl = 0;
+        bus.IStat = bus.IMask = 1;
+        bus.Write32(entry, EncodeI(4, 0, 0, 3));
+        bus.Write32(entry + 4, EncodeI(0x2B, 8, 9, 0));
+        bus.Write32(entry + 16, EncodeI(9, 0, 10, 1));
+        bus.Write32(0x80, EncodeI(9, 0, 11, 2));
+        cpu.RunBlock(3);
+        AssertEq(cpu.Cop0[14], entry + 16, "IOP interrupt EPC");
+        AssertEq(cpu.Gpr[10], 0u, "IOP interrupt precedes target");
+        AssertEq(cpu.Gpr[11], 2u, "IOP exception vector executed");
+    }
+
     private static void TestIopIdle()
     {
         using var ps2 = new Ps2System();
@@ -1504,6 +1575,7 @@ internal static unsafe class Program
         Run("GS physical page, block and column addresses", TestGsLayout);
         Run("GS RGB24 stream and high indexed lanes", TestGsPackedTransfer);
         Run("EE QFSRV all byte alignments and PPACB decode", TestQfsrv);
+        Run("IOP RAM, split blocks, cache isolation and MMIO interrupt", TestIopBlockMemory);
         Run("IOP self jump, delay slot and IRQ equivalence", TestIopIdle);
         Run("EE idle loop batching matches single steps", TestIdleLoop);
         Run("EventScheduler ordering & cancel", TestScheduler);

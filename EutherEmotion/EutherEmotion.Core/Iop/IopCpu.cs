@@ -43,6 +43,7 @@ public sealed class IopCpu
         Cop0[15] = 0x0000_001Fu; // PRId: PS2 IOP (distinct from PS1 0x0000_0002 & EE 0x0000_2E20)
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
     public void RunBlock(int instructions)
     {
         // A self jump with a NOP delay slot alternates between two PCs.
@@ -67,7 +68,7 @@ public sealed class IopCpu
             Step();
     }
 
-    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public void Step()
     {
         // Check external interrupt (IP2)
@@ -92,8 +93,7 @@ public sealed class IopCpu
         Pc = pc + 4;
         _pcOverridden = false;
 
-        // Cache-isolation check (IsC bit 16 of Status) — skip RAM writes when isolating cache
-        Execute(pc, instr, (Cop0[12] & (1u << 16)) != 0);
+        if (instr != 0) Execute(pc, instr);
         Gpr[0] = 0;
 
         if (wasBranch && !_pcOverridden)
@@ -114,22 +114,55 @@ public sealed class IopCpu
         _pcOverridden = true;
     }
 
-    private void Execute(uint pc, uint instr, bool isCacheIsolated)
-    {
-        if (instr == 0) return;
+    // Status.IsC suppresses stores while the cache is isolated.
+    private bool CacheIsolated => (Cop0[12] & (1u << 16)) != 0;
 
+    // Keep common instruction paths small enough to inline in RunBlock.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private void Execute(uint pc, uint instr)
+    {
+        int rs = (int)(instr >> 21) & 31;
+        int rt = (int)(instr >> 16) & 31;
+        short simm = (short)instr;
+        uint uimm = instr & 0xFFFF;
+        switch (instr >> 26)
+        {
+            case 0:
+                int rd = (int)(instr >> 11) & 31;
+                uint funct = instr & 63;
+                if (funct is 0x20 or 0x21) // ADD, ADDU
+                    Gpr[rd] = Gpr[rs] + Gpr[rt];
+                else if (funct == 8) // JR
+                {
+                    BranchPending = true;
+                    BranchTarget = Gpr[rs];
+                }
+                else ExecuteSpecial(pc, rs, rt, rd, (int)(instr >> 6) & 31, funct);
+                break;
+            case 0x02: BranchPending = true; BranchTarget = ((pc + 4) & 0xF000_0000u) | ((instr & 0x03FF_FFFFu) << 2); break;
+            case 0x03: Gpr[31] = pc + 8; BranchPending = true; BranchTarget = ((pc + 4) & 0xF000_0000u) | ((instr & 0x03FF_FFFFu) << 2); break;
+            case 0x04: if (Gpr[rs] == Gpr[rt]) { BranchPending = true; BranchTarget = (uint)(pc + 4 + (simm << 2)); } break;
+            case 0x05: if (Gpr[rs] != Gpr[rt]) { BranchPending = true; BranchTarget = (uint)(pc + 4 + (simm << 2)); } break;
+            case 0x08: // ADDI
+            case 0x09: Gpr[rt] = (uint)((int)Gpr[rs] + simm); break; // ADDIU
+            case 0x0C: Gpr[rt] = Gpr[rs] & uimm; break;
+            case 0x0F: Gpr[rt] = uimm << 16; break;
+            case 0x23: Gpr[rt] = Bus.Read32((uint)(Gpr[rs] + simm)); break;
+            case 0x2B: if (!CacheIsolated) Bus.Write32((uint)(Gpr[rs] + simm), Gpr[rt]); break;
+            default: ExecuteOther(pc, instr, rs, rt); break;
+        }
+    }
+
+    private void ExecuteOther(uint pc, uint instr, int rs, int rt)
+    {
         uint op = instr >> 26;
-        int rs = (int)((instr >> 21) & 0x1F);
-        int rt = (int)((instr >> 16) & 0x1F);
         int rd = (int)((instr >> 11) & 0x1F);
-        int shamt = (int)((instr >> 6) & 0x1F);
         uint funct = instr & 0x3F;
         short simm = (short)(instr & 0xFFFF);
         uint uimm = instr & 0xFFFF;
 
         switch (op)
         {
-            case 0x00: ExecuteSpecial(pc, rs, rt, rd, shamt, funct); break;
             case 0x01: // REGIMM
             {
                 bool bgez = (rt & 1) != 0;
@@ -139,20 +172,12 @@ public sealed class IopCpu
                 if (cond) { BranchPending = true; BranchTarget = (uint)(pc + 4 + (simm << 2)); }
                 break;
             }
-            case 0x02: BranchPending = true; BranchTarget = ((pc + 4) & 0xF000_0000u) | ((instr & 0x03FF_FFFFu) << 2); break;
-            case 0x03: Gpr[31] = pc + 8; BranchPending = true; BranchTarget = ((pc + 4) & 0xF000_0000u) | ((instr & 0x03FF_FFFFu) << 2); break;
-            case 0x04: if (Gpr[rs] == Gpr[rt]) { BranchPending = true; BranchTarget = (uint)(pc + 4 + (simm << 2)); } break;
-            case 0x05: if (Gpr[rs] != Gpr[rt]) { BranchPending = true; BranchTarget = (uint)(pc + 4 + (simm << 2)); } break;
             case 0x06: if ((int)Gpr[rs] <= 0) { BranchPending = true; BranchTarget = (uint)(pc + 4 + (simm << 2)); } break;
             case 0x07: if ((int)Gpr[rs] > 0) { BranchPending = true; BranchTarget = (uint)(pc + 4 + (simm << 2)); } break;
-            case 0x08: Gpr[rt] = (uint)((int)Gpr[rs] + simm); break; // ADDI
-            case 0x09: Gpr[rt] = (uint)((int)Gpr[rs] + simm); break; // ADDIU
             case 0x0A: Gpr[rt] = (int)Gpr[rs] < simm ? 1u : 0u; break; // SLTI
             case 0x0B: Gpr[rt] = Gpr[rs] < (uint)(int)simm ? 1u : 0u; break; // SLTIU
-            case 0x0C: Gpr[rt] = Gpr[rs] & uimm; break;
             case 0x0D: Gpr[rt] = Gpr[rs] | uimm; break;
             case 0x0E: Gpr[rt] = Gpr[rs] ^ uimm; break;
-            case 0x0F: Gpr[rt] = uimm << 16; break;
             case 0x10: // COP0
                 if (rs == 0x00) Gpr[rt] = Cop0[rd];
                 else if (rs == 0x04) Cop0[rd] = Gpr[rt];
@@ -170,7 +195,6 @@ public sealed class IopCpu
                 Gpr[rt] = (Gpr[rt] & mask) | (mem << (24 - shift));
                 break;
             }
-            case 0x23: Gpr[rt] = Bus.Read32((uint)(Gpr[rs] + simm)); break;
             case 0x24: Gpr[rt] = Bus.Read8((uint)(Gpr[rs] + simm)); break;
             case 0x25: Gpr[rt] = Bus.Read16((uint)(Gpr[rs] + simm)); break;
             case 0x26: // LWR
@@ -182,10 +206,10 @@ public sealed class IopCpu
                 Gpr[rt] = (Gpr[rt] & mask) | (mem >> shift);
                 break;
             }
-            case 0x28: if (!isCacheIsolated) Bus.Write8((uint)(Gpr[rs] + simm), (byte)Gpr[rt]); break;
-            case 0x29: if (!isCacheIsolated) Bus.Write16((uint)(Gpr[rs] + simm), (ushort)Gpr[rt]); break;
+            case 0x28: if (!CacheIsolated) Bus.Write8((uint)(Gpr[rs] + simm), (byte)Gpr[rt]); break;
+            case 0x29: if (!CacheIsolated) Bus.Write16((uint)(Gpr[rs] + simm), (ushort)Gpr[rt]); break;
             case 0x2A: // SWL
-                if (!isCacheIsolated)
+                if (!CacheIsolated)
                 {
                     uint addr = (uint)(Gpr[rs] + simm);
                     int shift = (int)((addr & 3u) * 8);
@@ -194,9 +218,8 @@ public sealed class IopCpu
                     Bus.Write32(addr & ~3u, (mem & mask) | (Gpr[rt] >> (24 - shift)));
                 }
                 break;
-            case 0x2B: if (!isCacheIsolated) Bus.Write32((uint)(Gpr[rs] + simm), Gpr[rt]); break;
             case 0x2E: // SWR
-                if (!isCacheIsolated)
+                if (!CacheIsolated)
                 {
                     uint addr = (uint)(Gpr[rs] + simm);
                     int shift = (int)((addr & 3u) * 8);
@@ -218,7 +241,6 @@ public sealed class IopCpu
             case 0x04: Gpr[rd] = Gpr[rt] << (int)(Gpr[rs] & 31); break;
             case 0x06: Gpr[rd] = Gpr[rt] >> (int)(Gpr[rs] & 31); break;
             case 0x07: Gpr[rd] = (uint)((int)Gpr[rt] >> (int)(Gpr[rs] & 31)); break;
-            case 0x08: BranchPending = true; BranchTarget = Gpr[rs]; break;
             case 0x09: { uint t = Gpr[rs]; Gpr[rd] = pc + 8; BranchPending = true; BranchTarget = t; break; }
             case 0x0C: RaiseException(8, pc, InDelaySlot); break; // SYSCALL
             case 0x0D: RaiseException(9, pc, InDelaySlot); break; // BREAK
@@ -243,8 +265,6 @@ public sealed class IopCpu
                 else { Lo = n / d; Hi = n % d; }
                 break;
             }
-            case 0x20:
-            case 0x21: Gpr[rd] = Gpr[rs] + Gpr[rt]; break;
             case 0x22:
             case 0x23: Gpr[rd] = Gpr[rs] - Gpr[rt]; break;
             case 0x24: Gpr[rd] = Gpr[rs] & Gpr[rt]; break;
