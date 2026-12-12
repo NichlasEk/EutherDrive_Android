@@ -399,6 +399,32 @@ public sealed class EeDmac
     private void ExecuteSprFrom()
     {
         ref var ch = ref _channels[(int)DmaChannelId.SprFrom];
+        CopyFromSpr(ref ch);
+        if (ch.Mode == 1)
+        {
+            // Destination chains keep each tag immediately before its payload.
+            // A chain with no END or enabled IRQ can wrap around the 16 KiB SPR.
+            for (int tags = 0; tags < 1024; tags++)
+            {
+                var tag = ReadSpr128(ch.Sadr);
+                ch.Sadr = (ch.Sadr + 16) & 0x3FF0u;
+                uint control = tag.GetElement(0);
+                uint id = (control >> 28) & 7;
+                if (id is not (0 or 1 or 7)) break;
+
+                ch.Chcr = (ch.Chcr & 0xFFFFu) | (control & 0xFFFF_0000u);
+                ch.Madr = tag.GetElement(1) & 0x7FFF_FFF0u;
+                ch.Qwc = control & 0xFFFFu;
+                CopyFromSpr(ref ch);
+                if (id == 0 && ((Ctrl >> 4) & 3) == 2) Stadr = ch.Madr;
+                if (id == 7 || (ch.Chcr & 0x8000_0080u) == 0x8000_0080u) break;
+            }
+        }
+        CompleteChannel(DmaChannelId.SprFrom);
+    }
+
+    private void CopyFromSpr(ref Channel ch)
+    {
         while (ch.Qwc > 0)
         {
             WriteRam128(ch.Madr, ReadSpr128(ch.Sadr));
@@ -406,7 +432,6 @@ public sealed class EeDmac
             ch.Sadr = (ch.Sadr + 16) & 0x3FF0u;
             ch.Qwc--;
         }
-        CompleteChannel(DmaChannelId.SprFrom);
     }
 
     private void ExecuteSprTo()

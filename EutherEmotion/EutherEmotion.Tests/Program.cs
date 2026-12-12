@@ -12,6 +12,39 @@ internal static unsafe class Program
     private static int _passed;
     private static int _failed;
 
+    private static void TestSprDestinationChain()
+    {
+        using var ps2 = new Ps2System();
+        var bus = ps2.Bus;
+        const uint dma = 0x1000_D000, spr = 0x7000_0000, dst = 0x0015_0000;
+        var a = Vector128.Create(1u, 2u, 3u, 4u);
+        var b = Vector128.Create(5u, 6u, 7u, 8u);
+        bus.Write32(0x1000_E000, 0x21); // Enable DMA, select SPR_FROM as stall source
+        bus.Write128(spr + 0x3FE0, Vector128.Create(0x8000_0002u, dst, 0u, 0u)); // CNTS + IRQ
+        bus.Write128(spr + 0x3FF0, a);
+        bus.Write128(spr, b);
+        bus.Write128(spr + 16, Vector128.Create(0x1000_0000u, dst + 32, 0u, 0u)); // Empty CNT
+        bus.Write128(spr + 32, Vector128.Create(0x7000_0001u, dst + 64, 0u, 0u)); // END
+        bus.Write128(spr + 48, a);
+
+        bus.Write32(dma + 0x80, 0x3FE0);
+        bus.Write32(dma, 0x184); // TIE stops after the first payload
+        Assert(bus.Read128(dst) == a && bus.Read128(dst + 16) == b, "SPR payload wraps");
+        AssertEq(bus.Read32(dma + 0x80), 16u, "SADR after IRQ");
+        AssertEq(bus.Read32(0x1000_E060), dst + 32, "CNTS advances stall address");
+        AssertEq(bus.Read128(dst + 64), Vector128<uint>.Zero, "END payload untouched");
+
+        bus.Write32(0x1000_E010, 0x100);
+        bus.Write32(dma + 0x80, 0x3FE0);
+        bus.Write32(dma, 0x104); // Ignore IRQ and follow the chain with initial QWC zero
+        Assert(bus.Read128(dst + 64) == a, "END payload copied to new destination");
+        AssertEq(bus.Read32(dma), 0x7000_0004u, "Last tag and cleared STR");
+        AssertEq(bus.Read32(dma + 0x10), dst + 80, "MADR after END");
+        AssertEq(bus.Read32(dma + 0x20), 0u, "QWC drained");
+        AssertEq(bus.Read32(dma + 0x80), 64u, "SADR after END");
+        AssertEq(bus.Read32(0x1000_E010) & 0x100, 0x100u, "SPR_FROM complete");
+    }
+
     private static void TestIpuNormalDma()
     {
         using var ps2 = new Ps2System();
@@ -1820,6 +1853,32 @@ internal static unsafe class Program
         }
     }
 
+    private static void TestTextureHighlights()
+    {
+        using var gs = new Core.Video.SoftwareGsRenderer();
+        gs.Reset();
+        BinaryPrimitives.WriteUInt32LittleEndian(gs.Vram.Slice(0x100000), 0xC0E08020u);
+        void Draw(ulong tfx, ulong tcc, uint color, uint expected)
+        {
+            gs.WriteInternalRegister(6, 0x1000 | (1ul << 14) | (tcc << 34) | (tfx << 35));
+            gs.WriteInternalRegister(0, 0x13);
+            gs.WriteInternalRegister(1, color);
+            gs.WriteInternalRegister(5, 0);
+            gs.WriteInternalRegister(5, 4ul << 4);
+            gs.WriteInternalRegister(5, 4ul << 20);
+            AssertEq(BinaryPrimitives.ReadUInt32LittleEndian(gs.Vram.Slice(12)),
+                expected, $"TFX={tfx} TCC={tcc} RGBA={color:X8}");
+        }
+
+        // Zero vertex alpha must leave the texture visible in HIGHLIGHT2.
+        Draw(3, 1, 0x00808080, 0xC0E08020);
+        Draw(3, 1, 0x60804080, 0xC0FFA080);
+        Draw(2, 1, 0x10804080, 0xD0F05030);
+        Draw(2, 1, 0x60804080, 0xFFFFA080);
+        Draw(2, 0, 0x60804080, 0x60FFA080);
+        Draw(3, 0, 0x10804080, 0x10F05030);
+    }
+
     private static void TestTextureModulation()
     {
         using var gs = new Core.Video.SoftwareGsRenderer();
@@ -1942,11 +2001,13 @@ internal static unsafe class Program
         Run("GS aligned block fills match individual pixels", TestGsBlockFill);
         Run("GS exact Z32 interpolation around reciprocal cutoff", TestTriangleDepth);
         Run("GS clipped triangle coverage against per-pixel edges", TestTriangleCoverage);
+        Run("GS HIGHLIGHT and HIGHLIGHT2 color and alpha", TestTextureHighlights);
         Run("GS indexed texture modulation and saturation", TestTextureModulation);
         Run("GS aligned scanout, scaling and VRAM wrap", TestScanoutBlocks);
         Run("GS physical page, block and column addresses", TestGsLayout);
         Run("GS RGB24 stream and high indexed lanes", TestGsPackedTransfer);
         Run("IPU bitstream preview and reset", TestIpuInput);
+        Run("SPR_FROM destination chains", TestSprDestinationChain);
         Run("IPU DMA refill and decode errors", TestIpuNormalDma);
         Run("IPU source chain backpressure", TestIpuDma);
         Run("EE QFSRV all byte alignments and PPACB decode", TestQfsrv);
@@ -2085,6 +2146,12 @@ internal static unsafe class Program
         ps2.Bus.Write32(0x1000_D480u, 0x0100u);      // SADR = 0x100
         ps2.Bus.Write32(0x1000_D400u, 0x0100u);      // CHCR STR=1
         Assert(ps2.Bus.Read128(0x7000_0100u) == q, "DMAC SPR_TO transfer");
+        ps2.Bus.Write32(0x1000_D010u, 0x0015_0040u);
+        ps2.Bus.Write32(0x1000_D020u, 1u);
+        ps2.Bus.Write32(0x1000_D080u, 0x0100u);
+        ps2.Bus.Write32(0x1000_D000u, 0x0100u);
+        Assert(ps2.Bus.Read128(0x0015_0040u) == q, "DMAC SPR_FROM transfer");
+        AssertEq(ps2.Bus.Read32(0x1000_D080u), 0x110u, "Normal mode stops after QWC");
     }
 
     private static void TestR5900Alu()

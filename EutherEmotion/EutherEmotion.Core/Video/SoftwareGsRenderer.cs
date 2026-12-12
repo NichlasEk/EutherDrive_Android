@@ -777,6 +777,15 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         if (_texTfx[ctx] == 1) // DECAL
             return useAlpha ? tex : (tex & 0xFFFFFF) | ((uint)a << 24);
 
+        if (_texTfx[ctx] >= 2) // HIGHLIGHT and HIGHLIGHT2
+        {
+            // Vertex alpha brightens RGB even when texture alpha controls blending.
+            uint alpha = !useAlpha ? a : _texTfx[ctx] == 3 ? tex >> 24
+                : Math.Min(255u, (tex >> 24) + a);
+            uint rgb = Modulate(tex, r, g, b, 0);
+            return AddRgb(rgb | (alpha << 24), a * 0x010101u);
+        }
+
         // A texture without alpha leaves vertex alpha unchanged (0x80 = 1).
         if (!useAlpha) tex = (tex & 0xFFFFFF) | 0x80000000;
         return Modulate(tex, r, g, b, a);

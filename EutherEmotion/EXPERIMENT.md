@@ -2030,3 +2030,50 @@ och kontrollera när VU1 läser flaggor och divisionsresultat.
 DOTNET_EnableHWIntrinsic=0. Den nya kontrollen kör både tolken och
 kompilerade instruktionspar. Gradius V matchade tidigare bildbuffertar
 vid 300, 400 och 500.
+
+## 2026-12-12 – SPR_FROM och matriser i God of War II
+
+Baslinje 043e37e7. I återspelningen av första striden gav ändrad
+fördröjning för Q, P och CLIP samma GS-kommandon. Sex misstänkta
+matrisblock i VU1 matchade VIF1-indata byte för byte. Spårning av
+EE under bildrutorna 4074–4080 visade två starter av SPR_FROM per
+bildruta med CHCR 0x104 och QWC 0. Den tidigare kopieringsloopen
+avslutade överföringen direkt. Därmed kunde gamla data ligga kvar
+på de adresser som VIF1 hämtade matriser från.
+
+SPR_FROM läser nu taggar och tillhörande data ur snabbminnet i
+kedjeläge. Testet täcker skilda måladresser, omslag vid 16 KiB,
+tomma block, avbrott och sista blockets data. Kontroll av register
+och kedjeläge mot [PS2tek](https://israpps.github.io/ps2tek/).
+
+I ett separat prov började rastreringen vid 4060. Med enbart DMA-fixen
+matchade båda bilderna körningen med full rastrering från start byte
+för byte. För PRIM 0x5C och TEST 0x5360B räknades trianglar med
+bredd över 512 eller höjd över 448 bildpunkter. Vid 4079–4080 sjönk
+antalet från 6660 till 0 och vid 4199–4200 från 6758 till 0.
+Figurerna var ändå svåra att se.
+
+## 2026-12-12 – GS HIGHLIGHT och HIGHLIGHT2
+
+I första striden använde många trianglar HIGHLIGHT2 med noll i
+hörnens alfakanal. MODULATE multiplicerade då bort texturens alfa.
+Renderaren följer nu [PS2teks tabell för texturfunktioner](https://israpps.github.io/ps2tek/).
+Båda lägena använder hörnets alfa för att öka RGB. Med RGBA-textur
+behåller HIGHLIGHT2 texturens alfa medan HIGHLIGHT summerar de två
+alfavärdena. Vid återspelning av samma GS-kommandon blev Kratos och
+soldaterna synliga. Bakgrunden är fortfarande mörk.
+
+Release byggdes utan varningar. Alla 92 tester passerade både med
+obligatorisk GPU och med CPU och DOTNET_EnableHWIntrinsic=0.
+Gradius V matchade tidigare bildbuffertar byte för byte vid 300,
+400 och 500.
+Med samma testprogram mot 043e37e7 misslyckades just de två
+nya testerna. Övriga 90 passerade.
+
+Körningen med båda ändringarna och GPU aktiverad nådde 4200 från
+spelstart. Vid 4080 och 4200 syntes Kratos, soldater och instruktioner.
+Vid 4080 skiljer sig den fullständiga bilden bytevis från den isolerade
+återspelningen som använder en äldre VRAM-startbild. Båda visar
+figurerna. Stickprov var 20:e bildruta från 4000 till 4200 tog ungefär
+200–250 ms per RunFrame. Med neutral spak och rastrering från 4060
+sågs en annan pose vid 4080. Fri rörelse och träffar är ännu obekräftade.
