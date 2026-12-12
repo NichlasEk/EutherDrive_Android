@@ -417,6 +417,7 @@ internal static unsafe class Program
     {
         using var fast = new Core.Video.SoftwareGsRenderer(threaded: true);
         using var reference = new Core.Video.SoftwareGsRenderer();
+        foreach (uint zFormat in new uint[] { 2, 10 })
         foreach (bool blend in new[] { false, true })
         foreach (uint texture in new uint[] { 0x3000, 0, 0x2000 })
         {
@@ -425,7 +426,7 @@ internal static unsafe class Program
                 gs.Reset();
                 new Random(936).NextBytes(gs.Vram);
                 gs.WriteInternalRegister(0x4C, (0xFF000000ul << 32) | (6ul << 16));
-                gs.WriteInternalRegister(0x4E, 256 | (10ul << 24) | (1ul << 32));
+                gs.WriteInternalRegister(0x4E, 256 | ((ulong)zFormat << 24) | (1ul << 32));
                 gs.WriteInternalRegister(0x47, gs == fast ? 0x5000Dul : 0x5000Ful);
                 gs.WriteInternalRegister(0x42, 0x48);
                 gs.WriteInternalRegister(0, blend ? 0x5Bul : 0x1Bul);
@@ -445,9 +446,18 @@ internal static unsafe class Program
                     Vertex(0, 0, 1, 0xF000);
                     Vertex(250, 0, 0.5f, 0x1234);
                     Vertex(0, 250, 2, 0x8888);
+                    // Opposite winding, overlapping pixels and a shared edge.
+                    Vertex(250, 0, 0.5f, 0x1234);
+                    Vertex(0, 250, 2, 0x8888);
+                    Vertex(250, 250, 1, 0xFFFF);
+                    Vertex(16, 16, 0.00005f, 0xFFFF);
+                    Vertex(185, 16, 0.0001f, 0xFFFF);
+                    Vertex(16, 185, 0.0002f, 0xFFFF);
                 }
             }
-            Assert(fast.Vram.SequenceEqual(reference.Vram), $"Read-only Z16S, blend {blend}, TEX {texture:X}");
+            if (texture != 0x3000 || Environment.GetEnvironmentVariable("EUTHEREMOTION_REQUIRE_GPU") == "1")
+                AssertEq(fast.GpuBatchCount, texture == 0x3000 ? 4L : 0L, "GPU eligibility and alias check");
+            Assert(fast.Vram.SequenceEqual(reference.Vram), $"Read-only Z format {zFormat}, blend {blend}, TEX {texture:X}");
         }
     }
 
@@ -715,6 +725,28 @@ internal static unsafe class Program
             vu.ExecuteMicro(0, 0, 0);
             AssertEq(vu.Vi[1], expected, $"Clip predicate {instruction:X8}");
         }
+    }
+
+    private static void TestVuMemoryWrap()
+    {
+        using var ps2 = new Ps2System();
+        var vu = ps2.Vu1;
+        vu.Vf[31] = Vector128.Create(1f, 2f, 3f, 4f);
+        vu.Vi[3] = 1023;
+        const uint code = 0x11008000;
+        ps2.Bus.Write32(code, 0x03E0FFFF); // SQ vf31,-1(vi0)
+        ps2.Bus.Write32(code + 4, 0x400002FF);
+        ps2.Bus.Write32(code + 8, 0x015E1800); // LQ.xz vf30,0(vi3)
+        ps2.Bus.Write32(code + 12, 0x2FF);
+        vu.ExecuteMicro(0, 0, 0, 1);
+        AssertEq(vu.StepLimitHits, 1L, "E without delay slot reaches limit");
+        AssertEq(vu.Pc, 8u, "PC at step limit");
+        vu.ExecuteMicro(0, 0, 0, 2);
+        AssertEq(vu.Vf[30].GetElement(0), 1f, "Wrapped load X");
+        AssertEq(vu.Vf[30].GetElement(1), 0f, "Masked load Y");
+        AssertEq(vu.Vf[30].GetElement(2), 3f, "Wrapped load Z");
+        AssertEq(vu.MicroInstructionsExecuted, 3L, "Count both calls");
+        AssertEq(vu.StepLimitHits, 1L, "Delay slot completed at limit");
     }
 
     private static void TestVuDelayAndConversion()
@@ -1005,6 +1037,7 @@ internal static unsafe class Program
         Run("GIF PACKED XYZF2 keeps Y independent of Z", TestGifPackedXyzf);
         Run("GIF PACKED 128-bit RGBAQ & XYZ2 unpacking", TestGifPackedMode);
         Run("VIF1 packed vectors, skip, fill and mask", TestVifUnpack);
+        Run("VU1 wrapped SQ and masked LQ at step limit", TestVuMemoryWrap);
         Run("VU1 all destination masks for VF, ACC and SQ", TestVuMasks);
         Run("VU1 clipping history, FCGET and masked bounds", TestVuClip);
         Run("VU1 branch and end delay slots, ITOF4, FTOI4 and MTIR", TestVuDelayAndConversion);
@@ -1417,6 +1450,25 @@ internal static unsafe class Program
         AssertEq(fb[off + 0], (byte)0x30, "VU1 sprite B");
         AssertEq(fb[off + 1], (byte)0xEE, "VU1 sprite G");
         AssertEq(fb[off + 2], (byte)0x10, "VU1 sprite R");
+
+        // FINISH can synchronously expose the current PC inside XGKICK.
+        var gs = (Core.Video.SoftwareGsRenderer)ps2.Gs;
+        gs.WritePrivilegedRegister(0x12001010, 0);
+        uint observedPc = uint.MaxValue;
+        long observedCount = -1;
+        gs.OnGsIrq = () =>
+        {
+            observedPc = ps2.Vu1.Pc;
+            observedCount = ps2.Vu1.MicroInstructionsExecuted;
+        };
+        ps2.Bus.Write128(vu1Data, Vector128.Create(1ul | (1ul << 15) | (1ul << 60), 0xEul).AsUInt32());
+        ps2.Bus.Write128(vu1Data + 16, Vector128.Create(0ul, 0x61ul).AsUInt32());
+        ps2.Bus.Write32(vu1Code + 16, xgKickLower);
+        ps2.Bus.Write32(vu1Code + 20, upperEndNop);
+        ps2.Vu1.ExecuteMicro(1, 0, 0, 3);
+        AssertEq(observedPc, 16u, "PC during FINISH callback");
+        AssertEq(observedCount, 3L, "Completed pairs before XGKICK");
+        AssertEq(ps2.Vu1.MicroInstructionsExecuted, 5L, "XGKICK counted once");
     }
 
     private static void TestHardwareGsBatcher()

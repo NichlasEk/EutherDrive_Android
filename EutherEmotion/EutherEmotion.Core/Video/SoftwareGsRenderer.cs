@@ -12,7 +12,7 @@ namespace EutherEmotion.Core.Video;
 /// host-to-local transfers (HWREG), 2D/3D primitive rasterization (Points, Lines,
 /// Triangles, Sprites), and BGRA32 scanout for EutherDrive.
 /// </summary>
-public sealed class SoftwareGsRenderer : IGsRenderer
+public sealed partial class SoftwareGsRenderer : IGsRenderer
 {
     public const int VramSize = 4 * 1024 * 1024;
     public const int DefaultWidth = 640;
@@ -160,7 +160,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         _scay1[0] = _scay1[1] = 447;
         _vCount = 0;
         _trxActive = false;
-        _primitivesDrawn = _parallelBatches = 0;
+        _primitivesDrawn = _parallelBatches = _gpuBatches = 0;
         SignalCount = 0;
         FinishCount = 0;
     }
@@ -1004,7 +1004,8 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         if (_triangleCount == 0) return;
         if (_estimatedPixels >= 4096 && _bottom - _top + 1 >= 2 * BandHeight && IndependentRows(_drawContext, _right, _bottom))
         {
-            Parallel.For(_top / BandHeight, _bottom / BandHeight + 1, BandOptions, DrawBand);
+            if (!TryGpuPalette(_drawContext))
+                Parallel.For(_top / BandHeight, _bottom / BandHeight + 1, BandOptions, DrawBand);
             _parallelBatches++;
         }
         else
@@ -1197,13 +1198,26 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         }
     }
 
+    private static bool TopLeft(Vertex a, Vertex b, bool reverse) =>
+        (a.Y == b.Y ? b.X < a.X : b.Y > a.Y) != reverse;
+
+    private void ShadePalette(int ctx, Vertex v2, Span<uint> palette, bool additive)
+    {
+        int paletteBase = (int)(_texCsa[ctx] * 16);
+        for (int i = 0; i < palette.Length; i++)
+        {
+            uint src = ApplyTextureFunction(ctx, _clutCache[(paletteBase + i) & 255], v2.R, v2.G, v2.B, v2.A);
+            // ALPHA=0x48 adds a nonnegative source term to the destination.
+            // Saturating the term first is exact, even for alpha > 128.
+            palette[i] = additive ? BlendGeneral(ctx, 0, src) : src;
+        }
+    }
+
     private void DrawRows(int ctx, Vertex v0, Vertex v1, Vertex v2,
         int minX, int maxX, int minY, int maxY, long area, bool flip)
     {
         // Only one triangle owns a shared edge. Keep interpolation weights
         // unbiased so translucent strips do not blend twice on the diagonal.
-        static bool TopLeft(Vertex a, Vertex b, bool reverse) =>
-            (a.Y == b.Y ? b.X < a.X : b.Y > a.Y) != reverse;
         int min0 = TopLeft(v1, v2, flip) ? 0 : 1;
         int min1 = TopLeft(v2, v0, flip) ? 0 : 1;
         int min2 = TopLeft(v0, v1, flip) ? 0 : 1;
@@ -1264,13 +1278,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         {
             // TEX0 snapshots the CLUT. Shade it once but read texels live
             // because the texture and destination may share VRAM.
-            for (int i = 0; i < palette.Length; i++)
-            {
-                uint src = ApplyTextureFunction(ctx, _clutCache[(paletteBase + i) & 255], v2.R, v2.G, v2.B, v2.A);
-                // ALPHA=0x48 adds a nonnegative source term to the destination.
-                // Saturating the term first is exact, even for alpha > 128.
-                palette[i] = paletteDepth && alphaBlend ? BlendGeneral(ctx, 0, src) : src;
-            }
+            ShadePalette(ctx, v2, palette, paletteDepth && alphaBlend);
         }
         if (tile)
         {
@@ -1662,6 +1670,11 @@ public sealed class SoftwareGsRenderer : IGsRenderer
     {
         var queue = _queue;
         _queue = null;
-        queue?.Dispose();
+        try { queue?.Dispose(); }
+        finally
+        {
+            _gpu?.Dispose();
+            _gpu = null;
+        }
     }
 }

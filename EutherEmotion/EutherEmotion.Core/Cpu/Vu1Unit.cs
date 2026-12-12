@@ -64,22 +64,27 @@ public sealed unsafe class Vu1Unit
 
     public void ExecuteMicro(uint startAddrWords, uint xtop, uint xitop, int maxSteps = 65536)
     {
-        Pc = (startAddrWords * 8u) & 0x3FF8u;
+        uint pc = (startAddrWords * 8u) & 0x3FF8u;
         XTop = xtop;
         XItop = xitop;
 
         uint branchTarget = NoBranch;
-        bool endPending = false;
+        bool endPending = false, ended = false;
 
-        for (int step = 0; step < maxSteps; step++)
+        // Keep the cursor local between dispatches. All VF writes go through
+        // WriteVf, so the constant vector needs initializing only once.
+        Vf[0] = Vector128.Create(0f, 0f, 0f, 1f);
+        long initialCount = MicroInstructionsExecuted;
+        int executed = 0;
+        while (executed < maxSteps)
         {
-            uint* pair = (uint*)(_codeMem + Pc);
+            uint* pair = (uint*)(_codeMem + pc);
             uint lower = pair[0], upper = pair[1];
 
             bool eBit = (upper & 0x4000_0000u) != 0; // E-bit: end after next (delay slot) instruction
             bool iBit = (upper & 0x8000_0000u) != 0; // I-bit: lower word is immediate float I
 
-            uint nextPc = (Pc + 8u) & 0x3FF8u;
+            uint nextPc = (pc + 8u) & 0x3FF8u;
 
             // Only a branch from the preceding pair redirects this pair's successor.
             uint successor = branchTarget != NoBranch ? branchTarget & 0x3FF8u : nextPc;
@@ -89,23 +94,44 @@ public sealed unsafe class Vu1Unit
             {
                 I = BitConverter.UInt32BitsToSingle(lower);
             }
+            else if (lower < 0x04000000u) // LQ and SQ
+            {
+                uint mask = (lower >> 21) & 15;
+                int ft = (int)(lower >> 16) & 31, fs = (int)(lower >> 11) & 31;
+                int offset = (int)(lower << 21) >> 21;
+                if ((lower & 0x02000000u) == 0)
+                {
+                    int addr = (Vi[fs & 15] + offset) & 1023;
+                    WriteVf(ft, Vector128.Load((float*)(_dataMem + addr * 16)), mask);
+                }
+                else
+                {
+                    int addr = (Vi[ft & 15] + offset) & 1023;
+                    StoreVf(_dataMem + addr * 16, Vf[fs], mask);
+                }
+            }
             else if (lower != 0x8000033C) // MOVE vf0, vf0
             {
-                branchTarget = ExecuteLower(lower, nextPc);
+                if ((lower & 0xFE0007FFu) == 0x800006FCu) // XGKICK
+                {
+                    // GIF callbacks can observe VU state during this pair.
+                    Pc = pc;
+                    MicroInstructionsExecuted = initialCount + executed;
+                    ExecuteXgKick(Vi[(lower >> 11) & 15]);
+                }
+                else
+                    branchTarget = ExecuteLower(lower, nextPc);
             }
 
-            Vf[0] = Vector128.Create(0f, 0f, 0f, 1f);
             Vi[0] = 0;
-            MicroInstructionsExecuted++;
-
-            Pc = successor; // MSCNT resumes after the E delay pair.
-            if (endPending)
-                return;
-
-            if (eBit)
-                endPending = true;
+            executed++;
+            pc = successor;
+            if (endPending) { ended = true; break; }
+            endPending = eBit;
         }
-        StepLimitHits++;
+        Pc = pc; // MSCNT resumes after the E delay pair.
+        MicroInstructionsExecuted = initialCount + executed;
+        if (!ended) StepLimitHits++;
     }
 
     // VU destination bits run from X (bit 3) to W (bit 0).
@@ -245,18 +271,6 @@ public sealed unsafe class Vu1Unit
 
         switch (op)
         {
-            case 0x00: // LQ
-            {
-                uint addr = (uint)((Vi[fs & 15] + imm11) * 16) & 0x3FF0u;
-                WriteVf(ft, Vector128.Load((float*)(_dataMem + addr)), dest);
-                break;
-            }
-            case 0x01: // SQ
-            {
-                uint addr = (uint)((Vi[ft & 15] + imm11) * 16) & 0x3FF0u;
-                StoreVf(_dataMem + addr, Vf[fs], dest);
-                break;
-            }
             case 0x04: // ILW
             {
                 uint addr = (uint)((Vi[fs & 15] + imm11) * 16) & 0x3FF0u;
@@ -405,9 +419,6 @@ public sealed unsafe class Vu1Unit
                             }
                             case 0x68: Vi[ft & 15] = (ushort)XTop; break;  // XTOP  (11010_111100)
                             case 0x69: Vi[ft & 15] = (ushort)XItop; break; // XITOP (11010_111101)
-                            case 0x6C: // XGKICK (11011_111100) -> stream GIF packet from VU1 Data Memory to GIF PATH1!
-                                ExecuteXgKick(Vi[fs & 15]);
-                                break;
                         }
                         break;
                     }

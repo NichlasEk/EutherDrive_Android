@@ -877,3 +877,63 @@ ytor på 15–33 rader. Menyn och båda banspåren behöll kontrollsummorna
 för hela VRAM och samma slutminne. UI-bygget hade 504 varningar och
 0 fel. PS2-kärnans SHA-256 matchade den testade versionen. Ingen ny
 mätning i öppet UI eller på Android ingår i omtestet.
+
+## 2026-12-12 – OpenCL för bakgrunder och snabbare VU1-minnesåtkomst
+
+På Linux med trådad GS, SIMD och minst fyra tillgängliga processorer
+kan `EUTHEREMOTION_GPU=1` aktivera OpenCL. UI använder redan trådad GS för
+PS2. I EutherEmotion.Headless behövs även `--threaded-gs`. Fältet `gpu`
+visar hur många av de parallella grupperna som slutfördes på grafikkortet.
+
+Första versionen hanterar stora triangellistor med PSMT4, STQ, jämn färg
+per triangel, PSMCT32 med skyddad alfa, skrivskyddat Z16 eller Z16S,
+GEQUAL och transparenta texlar som kastas. Den klarar även additiv
+blandning med ALPHA 0x48. Varje GPU-tråd följer ritordningen för en
+pixel. CPU och GPU använder samma sidtabeller och förberäknade palett.
+Överlappande ytor, andra ritlägen och små grupper går till CPU:n.
+Kärnan kopierar in bildyta, djup och textur för varje grupp och hämtar
+tillbaka bildytan före nästa grupp. Först efter lyckad läsning ändras
+emulatorns grafikminne. OpenCL-fel stänger av GPU-vägen för den instansen.
+
+VU1 hanterar LQ och SQ i huvudslingan och håller programräknaren lokal.
+XGKICK publicerar räknarna innan GIF kan utlösa ett avbrott. Testerna
+täcker negativ adress, maskerad laddning, avbrott och E-bitens
+fördröjningsplats vid steggränsen.
+
+Kör från EutherEmotion med OpenCL-drivrutin och ett kompatibelt grafikkort
+för att kräva att palettestet verkligen använder GPU:n.
+
+```sh
+dotnet build -c Release -p:N64LiveGpu=true
+EUTHEREMOTION_GPU=1 EUTHEREMOTION_REQUIRE_GPU=1 dotnet EutherEmotion.Tests/bin/Release/net8.0/EutherEmotion.Tests.dll
+```
+
+### Gradius V på Linux x64 med RTX 4090
+
+Samma skriptade inmatning via Ps2Adapter utan öppet fönster, en körning
+per version. Jämförelsen använder den tidigare mätningen av a45d53bc.
+
+| Version | Bildruta 2 001–2 500 | Bildruta 3 401–3 700 | Totalt 3 800 bildrutor |
+| --- | ---: | ---: | ---: |
+| a45d53bc | 14,39 s (34,7/s) | 16,55 s (18,1/s) | 113,74 s |
+| Ny VU1 och OpenCL | 16,84 s (29,7/s) | 15,09 s (19,9/s) | 114,16 s |
+
+GPU:n slutförde 1 537 grupper. Alla 38 BGRA-stickprov stämde bytevis.
+SHA-256 för ljudet i samtliga 38 intervall och XGKICK-räknarna matchade.
+Tre separata GS-spår om 70 bildrutor vardera behöll samma sammanlagda
+SHA-256 för hela VRAM efter varje bildruta samt identiskt slutminne.
+Menyspåret och det tidiga banspåret använde CPU. Det sena banspåret
+körde 210 grupper på GPU. Det går därför inte att tillskriva skillnaden
+vid banstarten GPU:n utifrån tidsprovet. CPU är fortsatt standard.
+Nästa mätning bör separera kopiering, väntan på GPU och beräkningstid
+innan fler ritlägen flyttas över.
+
+Ett separat VU1-prov med 25,6 miljoner blandade instruktionspar tog
+454,05 ms före och 357,37 ms efter ändringen, median av tre varma
+körningar. De observerade registren och räknarna stämde överens.
+
+61 av 61 tester gick igenom i vart och ett av fyra lägen med standardval,
+krav på GPU, två processorer utan hårdvaruintrinsics samt OpenCL aktiverat
+med saknad drivrutin. PS2-bygget gav noll varningar och fel. UI-bygget gav
+504 varningar och noll fel. PS2-kärnans SHA-256 var identisk i UI och
+adapterprovet. Ingen ny körning i öppet fönster eller på Android ingår.
