@@ -1161,6 +1161,13 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         var pixels = MemoryMarshal.Cast<byte, uint>(_vram);
         var depths = MemoryMarshal.Cast<byte, ushort>(_vram);
 
+        // Add column offsets before applying the Z block permutation and
+        // wrapping to 4 MiB. Both bases are page aligned.
+        int fbRow = (int)(GsLayout.Address(fb, width, 0, y) >> 2);
+        int zRow = (int)(GsLayout.Address(zb, width, 0, y, format & 0xF) >> 1);
+        var fbColumns = GsLayout.FrameColumns;
+        var zColumns = GsLayout.DepthColumns(format);
+
         // Each numerator is affine in X. Scale the color gradients once,
         // keeping all fractional bits until the final shift. Unsigned wrap
         // represents negative increments and cancels in the covered span.
@@ -1182,7 +1189,7 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
              red = unchecked(red + dr), green = unchecked(green + dg),
              blue = unchecked(blue + db), z = unchecked(z + dz))
         {
-            int zi = (int)(GsLayout.Address(zb, width, x, y, format) >> 1);
+            int zi = ((zRow + zColumns[x]) ^ (0x1800 >> 1)) & (VramSize / 2 - 1);
             ushort depth = flatDepth ? (ushort)c.Z : (ushort)(depthScale != 0 ? Math.BigMul(z, depthScale, out _) : z / (ulong)area);
             if (depth < depths[zi]) continue;
 
@@ -1197,7 +1204,7 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
             {
                 uint contribution = shaded[idx];
                 if (contribution < 0x01000000) continue;
-                int dest = (int)(GsLayout.Address(fb, width, x, y) >> 2);
+                int dest = (fbRow + fbColumns[x]) & (VramSize / 4 - 1);
                 uint dst = pixels[dest];
                 pixels[dest] = additive ? AddRgb(dst, contribution)
                     : (dst & 0xFF000000) | (contribution & 0xFFFFFF);
@@ -1209,7 +1216,7 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
 
             uint src = Modulate(tex, (byte)(red >> 56), (byte)(green >> 56), (byte)(blue >> 56), 128);
             depths[zi] = depth;
-            int pos = (int)(GsLayout.Address(fb, width, x, y) >> 2);
+            int pos = (fbRow + fbColumns[x]) & (VramSize / 4 - 1);
             pixels[pos] = (pixels[pos] & 0xFF000000) | (src & 0xFFFFFF);
         }
     }

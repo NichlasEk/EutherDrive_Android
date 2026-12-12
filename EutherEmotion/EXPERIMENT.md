@@ -1219,3 +1219,72 @@ Nästa jämförelse bör mäta EE- och GS-ändringarna separat.
 processorer utan SIMD samt med dold OpenCL-drivrutin. PS2-lösningen byggde
 utan varningar eller fel. UI byggde med 504 varningar och noll fel och
 innehöll samma PS2-kärna som spelprovet. Android har inte provats här.
+
+## 2026-12-12 – Kolumnadresser för indexerade trianglar
+
+### Kontroll av föregående ändringar
+
+Två separata Release-byggen utgick från `ef9170ad`. Det första använde
+OpenCL-koden från `bff35f1e` och det andra använde EE-JIT från samma
+äldre version. Samma styrsekvens i Ps2Adapter med OpenCL aktiverat kördes
+utan fönster. Kärnans SHA-256 kontrollerades i respektive testkatalog.
+
+| Ändring sedan bff35f1e | 3 800 bildrutor | 2 001–2 500 | 3 401–3 700 |
+| --- | ---: | ---: | ---: |
+| Enbart EE-JIT | 114,78 s | 13,94 s | 16,49 s |
+| Enbart OpenCL | 129,37 s | 19,42 s | 14,31 s |
+
+Båda matchade alla 38 BGRA-kontroller och samtliga ljudblock i kontrollen
+från föregående försök. Andra byggen belastade datorn olika mycket under
+körningarna. Tiderna räcker därför inte för att fördela den tidigare
+skillnaden på EE och OpenCL.
+
+### Isolerad rendering av bildruta 3 701–3 770
+
+För PSMCT32, Z16 och Z16S använder X och Y skilda bitar i adressen inom
+en sida. Tre tabeller med 2 048 kolumnförskjutningar vardera kostar totalt
+24 KiB. Den indexerade pixelrutinen tar fram radadressen en gång, lägger
+till kolumnens förskjutning och sköter Z-blockordning och omslag vid 4 MiB.
+PSMT4 och PSMT8 behåller sin ordinarie texturadressering.
+
+Spåret innehåller 3 203 097 registerskrivningar och 701 600 primitiver.
+OpenCL var avstängt. Varje process körde spåret två gånger. Med trådad
+GS var ordningen A, B, C, C, B, A. Tabellen visar medelvärdet för andra
+varvet i respektive process. En separat serie med seriell GS på logisk
+CPU 10 mätte användarlägets instruktioner för hela processen inklusive
+start, båda varven och hashning med `perf stat`.
+
+| Variant | Trådad GS | Seriell GS, andra varvet | Instruktioner, miljarder |
+| --- | ---: | ---: | ---: |
+| A, ef9170ad | 2 235 ms | 3 432 ms | 73,02 |
+| B, kolumntabeller | 1 993 ms | 2 888 ms | 64,01 |
+| C, även separata kodvägar för skrivbart och låst Z | 2 056 ms | 2 808 ms | 64,13 |
+
+B minskade instruktionerna med 12,3 procent och tiden i det trådade
+provet med 10,9 procent. C gav blandade resultat och lämnades utanför.
+Alla 18 varv hade samma samlade SHA-256 för grafikminnet vid varje
+bildgräns och samma slutminne som referensen.
+
+### Gradius V med OpenCL och trådad GS
+
+Ps2Adapter kördes först med B och direkt därefter med A, båda utan
+fönster. SHA-256 för respektive laddad kärnfil kontrollerades.
+
+| Mätning | ef9170ad | Kolumntabeller |
+| --- | ---: | ---: |
+| 3 800 bildrutor | 111,52 s | 109,23 s |
+| 2 001–2 500 | 34,1 bilder/s | 34,8 bilder/s |
+| 3 401–3 700 | 20,7 bilder/s | 22,9 bilder/s |
+
+Tiden för de 300 tunga bildrutorna sjönk från 14,49 till 13,12 s,
+motsvarande 10,4 procent högre bildfrekvens. Totaltiden sjönk 2,1 procent.
+Det är en körning per version på delad maskin. Samtliga 38 sparade bilder
+och ljudhashar för 38 block om 100 bildrutor matchade. Båda körde 1 316
+GPU-grupper och 962 144 169 VU1-par utan träff på steggränsen.
+
+67 av 67 tester passerade i standardläge, med obligatorisk GPU, med två
+processorer utan SIMD samt med dold OpenCL-drivrutin. Det nya testet
+kontrollerar både färg och djup över VRAM-gränsen för Z16 och Z16S mot
+den generella pixelrutinen. PS2-lösningen byggde utan varningar eller fel.
+UI-bygget hade 504 varningar och noll fel. Kärnfilen i UI matchade
+spelprovet med SHA-256. Android och öppet fönster ingick inte.

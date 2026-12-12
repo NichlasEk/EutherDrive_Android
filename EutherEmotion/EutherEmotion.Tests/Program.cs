@@ -561,6 +561,39 @@ internal static unsafe class Program
         }
     }
 
+    private static void TestIndexedRowWrap()
+    {
+        using var fast = new Core.Video.SoftwareGsRenderer();
+        using var reference = new Core.Video.SoftwareGsRenderer();
+        foreach (ulong zFormat in new ulong[] { 2, 10 })
+        foreach (bool wrapDepth in new[] { false, true })
+        {
+            foreach (var gs in new[] { fast, reference })
+            {
+                gs.Reset();
+                // X pages 30 and 31 straddle the VRAM boundary at base 481.
+                ulong fb = wrapDepth ? 100ul : 481ul, zb = wrapDepth ? 481ul : 100ul;
+                gs.WriteInternalRegister(0x4C, fb | (32ul << 16) | (0xFF000000ul << 32));
+                gs.WriteInternalRegister(0x4E, zb | (zFormat << 24));
+                gs.WriteInternalRegister(0x40, (2047ul << 16) | (127ul << 48));
+                gs.WriteInternalRegister(0x47, gs == fast ? 0x5000Dul : 0x5000Ful);
+                BinaryPrimitives.WriteUInt32LittleEndian(gs.Vram.Slice(0x3800 * 256), 0x80804020);
+                gs.WriteInternalRegister(6, 0x3000ul | (2ul << 14) | (0x14ul << 20) |
+                    (7ul << 26) | (7ul << 30) | (1ul << 34) | (0x3800ul << 37) | (1ul << 61));
+                gs.WriteInternalRegister(0, 0x1B);
+                gs.WriteInternalRegister(1, 0x3F80000080808080ul);
+                void Vertex(int x, int y) => gs.WriteInternalRegister(5,
+                    (uint)((x << 4) | (y << 20)) | (0xFFFFul << 32));
+                Vertex(1920, 0);
+                Vertex(2064, 0);
+                Vertex(2064, 128);
+            }
+            Assert(fast.Vram[..8192].ContainsAnyExcept((byte)0) &&
+                fast.Vram[^8192..].ContainsAnyExcept((byte)0), "Writes on both sides of VRAM wrap");
+            Assert(fast.Vram.SequenceEqual(reference.Vram), $"Wrapped indexed row Z{zFormat} depth={wrapDepth}");
+        }
+    }
+
     private static void TestIndexedSpans()
     {
         using var fast = new Core.Video.SoftwareGsRenderer(threaded: true);
@@ -1266,6 +1299,7 @@ internal static unsafe class Program
         Run("GS indexed tiles match general rasterizer", TestIndexedTiles);
         Run("GS GPU surface reuse and direct VRAM writes", TestGpuSurfaceReuse);
         Run("GS read-only depth and additive indexed shading", TestPaletteDepth);
+        Run("GS indexed rows cross VRAM boundary", TestIndexedRowWrap);
         Run("GS indexed spans match general rasterizer", TestIndexedSpans);
         Run("GS source alpha matches channel arithmetic", TestGsBlend);
         Run("GS aligned block fills match individual pixels", TestGsBlockFill);

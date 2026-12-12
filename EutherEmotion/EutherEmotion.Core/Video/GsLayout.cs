@@ -12,6 +12,24 @@ internal static class GsLayout
     private static readonly ushort[] Index8 = Build(128, 64, 16, 16, 2);
     private static readonly ushort[] Index4 = Build(128, 128, 32, 16, 1);
 
+    // Unlike indexed textures, the color and depth layouts use disjoint
+    // bits for X and Y within a page. SCISSOR limits X to 11 bits. Store
+    // column offsets in elements, including horizontal page crossings.
+    private static readonly int[] Columns32 = BuildColumns(0, 2);
+    private static readonly int[] Columns16 = BuildColumns(2, 1);
+    private static readonly int[] Columns16S = BuildColumns(10, 1);
+
+    private static int[] BuildColumns(uint format, int shift)
+    {
+        var columns = new int[2048];
+        for (int x = 0; x < columns.Length; x++)
+            columns[x] = (int)(Address(0, 64, x, 0, format) >> shift);
+        return columns;
+    }
+
+    internal static ReadOnlySpan<int> FrameColumns => Columns32;
+    internal static ReadOnlySpan<int> DepthColumns(uint format) => (format & 8) != 0 ? Columns16S : Columns16;
+
     // Same page permutations for the OpenCL palette kernel.
     internal static ushort[] PaletteMaps() => [.. Color32, .. Color16, .. Color16S, .. Index4, .. Index8];
 
