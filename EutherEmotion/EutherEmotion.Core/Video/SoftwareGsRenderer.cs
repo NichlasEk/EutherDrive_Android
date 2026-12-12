@@ -98,8 +98,11 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
 
     private readonly Triangle[]? _triangles;
     private int _triangleCount, _top, _bottom, _right, _estimatedPixels, _drawContext;
+    private bool _batchBlends;
+    private readonly uint[] _palette8 = new uint[256];
+    private bool _usePalette8;
     private readonly record struct Triangle(Vertex A, Vertex B, Vertex C,
-        int Left, int Right, int Top, int Bottom, long Area, bool Flip);
+        int Left, int Right, int Top, int Bottom, long Area, bool Flip, bool Blend);
 
     private GsCommandQueue? _queue;
     private long _primitivesDrawn, _parallelBatches;
@@ -235,12 +238,19 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
 
     private void ApplyQueuedRegister(byte reg, ulong value)
     {
-        // Only vertex attributes and positions can change during a batch.
-        // PRIM also resets the strip, but writing the same value preserves
-        // the drawing state used by triangles already in the batch.
-        if (_triangleCount != 0 && reg is not (1 or 2 or 3 or 4 or 5 or 0xC or 0xD) &&
-            !(reg == 0 && (value & 0x7FF) == _primRegister))
-            FinishTriangles();
+        // ABE travels with the triangle. An ALPHA write can only affect
+        // earlier triangles if at least one of them uses blending.
+        if (_triangleCount != 0 && reg is not (1 or 2 or 3 or 4 or 5 or 0xC or 0xD))
+        {
+            bool compatible = reg switch
+            {
+                0 => ((value ^ _primRegister) & 0x7BF) == 0,
+                0x1B => _usePrimAttributes || ((value ^ _primMode) & 0x7B8) == 0,
+                0x42 or 0x43 => !_batchBlends || reg - 0x42 != _drawContext || value == _alphaReg[_drawContext],
+                _ => false
+            };
+            if (!compatible) FinishTriangles();
+        }
         ApplyRegister(reg, value);
     }
 
@@ -974,9 +984,10 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         bool flip = area < 0;
         if (flip) area = -area;
 
+        bool blend = (EffectivePrim & 0x40) != 0;
         if (_triangles == null)
         {
-            DrawRows(ctx, v0, v1, v2, minX, maxX, minY, maxY, area, flip);
+            DrawRows(ctx, v0, v1, v2, minX, maxX, minY, maxY, area, flip, blend);
             return;
         }
 
@@ -987,12 +998,14 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
             _right = maxX;
             _drawContext = ctx;
             _estimatedPixels = 0;
+            _batchBlends = false;
         }
         _top = Math.Min(_top, minY);
         _bottom = Math.Max(_bottom, maxY);
         _right = Math.Max(_right, maxX);
         _estimatedPixels += Math.Min((int)(area / 2), (maxX - minX + 1) * (maxY - minY + 1));
-        _triangles[_triangleCount++] = new(v0, v1, v2, minX, maxX, minY, maxY, area, flip);
+        _batchBlends |= blend;
+        _triangles[_triangleCount++] = new(v0, v1, v2, minX, maxX, minY, maxY, area, flip, blend);
         if (_triangleCount == _triangles.Length) FinishTriangles();
     }
 
@@ -1004,8 +1017,10 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         if (_triangleCount == 0) return;
         if (_estimatedPixels >= 4096 && _bottom - _top + 1 >= 2 * BandHeight && IndependentRows(_drawContext, _right, _bottom))
         {
+            _usePalette8 = PreparePalette8(_drawContext);
             if (!TryGpuPalette(_drawContext))
                 Parallel.For(_top / BandHeight, _bottom / BandHeight + 1, BandOptions, DrawBand);
+            _usePalette8 = false;
             _parallelBatches++;
         }
         else
@@ -1024,7 +1039,7 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
             ref readonly var t = ref _triangles![i];
             if (t.Top > last || t.Bottom < first) continue;
             DrawRows(_drawContext, t.A, t.B, t.C, t.Left, t.Right,
-                Math.Max(first, t.Top), Math.Min(last, t.Bottom), t.Area, t.Flip);
+                Math.Max(first, t.Top), Math.Min(last, t.Bottom), t.Area, t.Flip, t.Blend);
         }
     }
 
@@ -1201,12 +1216,37 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
     private static bool TopLeft(Vertex a, Vertex b, bool reverse) =>
         (a.Y == b.Y ? b.X < a.X : b.Y > a.Y) != reverse;
 
+    private static uint Color(Vertex v) => PackRgba(v.R, v.G, v.B, v.A);
+
+    // Share one pre-shaded CLUT across all worker bands for flat PSMT8
+    // batches. IndependentRows has already excluded texture feedback.
+    private bool PreparePalette8(int ctx)
+    {
+        if (_texPsm[ctx] != 0x13 || (EffectivePrim & 0x110) != 0x10 ||
+            _testReg[ctx] != 0x5000D || !_zbufMask[ctx] ||
+            _zFormat[ctx] is not (0x32 or 0x3A) || _fbMask[ctx] != 0xFF000000 ||
+            (_batchBlends && (byte)_alphaReg[ctx] != 0x48)) return false;
+
+        var first = _triangles![0].A;
+        uint color = Color(first);
+        for (int i = 0; i < _triangleCount; i++)
+        {
+            ref readonly var t = ref _triangles[i];
+            if (t.Blend != _batchBlends || Color(t.A) != color ||
+                Color(t.B) != color || Color(t.C) != color) return false;
+        }
+        ShadePalette(ctx, first, _palette8, _batchBlends);
+        return true;
+    }
+
     private void ShadePalette(int ctx, Vertex v2, Span<uint> palette, bool additive)
     {
         int paletteBase = (int)(_texCsa[ctx] * 16);
         for (int i = 0; i < palette.Length; i++)
         {
-            uint src = ApplyTextureFunction(ctx, _clutCache[(paletteBase + i) & 255], v2.R, v2.G, v2.B, v2.A);
+            int index = palette.Length == 256 && _texCsm[ctx] == 0
+                ? (i & ~0x18) | ((i & 8) << 1) | ((i & 16) >> 1) : i;
+            uint src = ApplyTextureFunction(ctx, _clutCache[(paletteBase + index) & 255], v2.R, v2.G, v2.B, v2.A);
             // ALPHA=0x48 adds a nonnegative source term to the destination.
             // Saturating the term first is exact, even for alpha > 128.
             palette[i] = additive ? BlendGeneral(ctx, 0, src) : src;
@@ -1214,7 +1254,7 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
     }
 
     private void DrawRows(int ctx, Vertex v0, Vertex v1, Vertex v2,
-        int minX, int maxX, int minY, int maxY, long area, bool flip)
+        int minX, int maxX, int minY, int maxY, long area, bool flip, bool alphaBlend)
     {
         // Only one triangle owns a shared edge. Keep interpolation weights
         // unbiased so translucent strips do not blend twice on the diagonal.
@@ -1226,8 +1266,6 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
         int width = _fbWidth[ctx];
         bool textured = (EffectivePrim & (1u << 4)) != 0;
         bool useUv = (EffectivePrim & (1u << 8)) != 0;
-        bool alphaBlend = (EffectivePrim & (1u << 6)) != 0;
-
         uint color = PackRgba(v2.R, v2.G, v2.B, v2.A);
         bool flatColor = color == PackRgba(v0.R, v0.G, v0.B, v0.A) && color == PackRgba(v1.R, v1.G, v1.B, v1.A);
         bool flatDepth = v0.Z == v1.Z && v0.Z == v2.Z;
@@ -1256,7 +1294,7 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
             area <= (1 << 24) && BitConverter.IsLittleEndian;
         bool indexedDepth = indexedZ16 && !alphaBlend && !_zbufMask[ctx] &&
             _texTcc[ctx] == 1 && _texTfx[ctx] == 0 && v0.A == 128 && v1.A == 128 && v2.A == 128;
-        bool paletteDepth = indexedZ16 && fourBit && flatColor && _zbufMask[ctx] &&
+        bool paletteDepth = indexedZ16 && (fourBit || _usePalette8) && flatColor && _zbufMask[ctx] &&
             (!alphaBlend || (byte)_alphaReg[ctx] == 0x48);
         // For 8-bit components n <= 255 * area. Using ceil(2^56 / area)
         // gives floor(n / area) exactly: 255 * area^2 < 2^56 for 12-bit
@@ -1274,7 +1312,7 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
             TileAxis(v0.Y, v1.Y, v2.Y, v0.T, v1.T, v2.T, out y0, out tileHeight);
         Span<uint> palette = stackalloc uint[16];
         Span<int> columns = stackalloc int[tile ? maxX - minX + 1 : 0];
-        if (tile || paletteDepth)
+        if (tile || (paletteDepth && fourBit))
         {
             // TEX0 snapshots the CLUT. Shade it once but read texels live
             // because the texture and destination may share VRAM.
@@ -1312,7 +1350,8 @@ public sealed partial class SoftwareGsRenderer : IGsRenderer
             if (indexedDepth || paletteDepth)
             {
                 DrawIndexedSpan(ctx, v0, v1, v2, minX + first, minX + last, y,
-                    e0, e1, e2, dx0, dx1, dx2, area, reciprocal, depthScale, paletteDepth ? palette : default, alphaBlend);
+                    e0, e1, e2, dx0, dx1, dx2, area, reciprocal, depthScale,
+                    !paletteDepth ? default : fourBit ? palette : _palette8, alphaBlend);
                 continue;
             }
             for (int x = minX + first; x <= minX + last; x++, e0 += dx0, e1 += dx1, e2 += dx2)

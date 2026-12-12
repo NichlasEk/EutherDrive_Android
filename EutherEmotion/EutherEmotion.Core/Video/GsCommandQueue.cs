@@ -10,6 +10,7 @@ internal sealed class GsCommandQueue : IDisposable
     {
         public readonly (byte Register, ulong Value)[] Commands = new (byte, ulong)[2048];
         public int Count;
+        public bool Finish;
     }
 
     private readonly Batch[] _ring = [new(), new(), new(), new(), new(), new(), new(), new()];
@@ -18,7 +19,7 @@ internal sealed class GsCommandQueue : IDisposable
     private readonly Action _finishBatch;
     private Batch _current;
     private int _read, _write, _pending;
-    private bool _stop;
+    private bool _stop, _needsFinish;
     private ExceptionDispatchInfo? _fault;
 
     public GsCommandQueue(Action<byte, ulong> draw, Action finishBatch)
@@ -34,12 +35,16 @@ internal sealed class GsCommandQueue : IDisposable
     {
         var batch = _current;
         batch.Commands[batch.Count++] = (register, value);
-        if (batch.Count == batch.Commands.Length) Publish();
+        if (batch.Count == batch.Commands.Length) Publish(finish: false);
     }
 
-    public void Publish()
+    // A full transport block need not terminate a draw. Explicit publication
+    // (VBlank or Flush) must finish even when the last block was exactly full.
+    public void Publish(bool finish = true)
     {
-        if (_current.Count == 0) return;
+        if (_current.Count == 0 && !_needsFinish) return;
+        _current.Finish = finish;
+        _needsFinish = !finish;
         lock (_ring)
         {
             _fault?.Throw();
@@ -85,7 +90,7 @@ internal sealed class GsCommandQueue : IDisposable
                     var (reg, value) = batch.Commands[i];
                     _draw(reg, value);
                 }
-                _finishBatch();
+                if (batch.Finish) _finishBatch();
 
                 lock (_ring)
                 {

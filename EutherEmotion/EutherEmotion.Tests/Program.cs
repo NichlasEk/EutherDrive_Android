@@ -413,10 +413,65 @@ internal static unsafe class Program
         }
     }
 
+    private static void TestGsQueueBoundary()
+    {
+        using var queued = new Core.Video.SoftwareGsRenderer(threaded: true);
+        using var serial = new Core.Video.SoftwareGsRenderer();
+        foreach (bool prim in new[] { false, true })
+        foreach (bool vblank in new[] { false, true })
+        foreach (bool changeAlpha in new[] { false, true })
+        {
+            foreach (var gs in new[] { queued, serial })
+            {
+                gs.Reset();
+                new Random(231).NextBytes(gs.Vram);
+                int count = 0;
+                void Write(byte reg, ulong value)
+                {
+                    gs.WriteInternalRegister(reg, value);
+                    count++;
+                }
+                void Triangle()
+                {
+                    Write(5, 0xFFFFul << 32);
+                    Write(5, (0xFFFFul << 32) | (380ul << 4));
+                    Write(5, (0xFFFFul << 32) | (370ul << 20));
+                }
+                Write(0x4C, (0xFF000000ul << 32) | (6ul << 16));
+                Write(0x4E, 256 | (2ul << 24) | (1ul << 32));
+                Write(0x47, 0x5000D);
+                Write(6, 0x3000ul | (4ul << 14) | (0x14ul << 20) |
+                    (8ul << 26) | (8ul << 30) | (0x3800ul << 37) | (1ul << 61));
+                Write(0x1A, prim ? 1ul : 0ul);
+                Write(0, 0x1B);
+                Write(0x1B, 0x18);
+                Write(1, 0x80808080);
+                Triangle();
+                while (count < 2048) Write(1, 0x60406070);
+                if (prim) Write(0, 0x5B);
+                else Write(0x1B, 0x58);
+                Write(0x42, 0x48);
+                Triangle();
+                if (changeAlpha) Write(0x42, 0x44);
+                Triangle();
+                // No partial transport block remains at VBlank or Flush.
+                while (count < 4096) Write(1, 0);
+                if (vblank) gs.OnVBlank();
+                gs.Flush();
+            }
+            Assert(queued.Vram.SequenceEqual(serial.Vram), "Full queue blocks preserve ABE and ALPHA order");
+            if (Environment.ProcessorCount >= 4)
+                AssertEq(queued.ParallelBatchCount, changeAlpha ? 2L : 1L, "Split only on conflicting ALPHA");
+            if (Environment.GetEnvironmentVariable("EUTHEREMOTION_REQUIRE_GPU") == "1")
+                AssertEq(queued.GpuBatchCount, 1L, "Mixed additive and opaque palette batch");
+        }
+    }
+
     private static void TestPaletteDepth()
     {
         using var fast = new Core.Video.SoftwareGsRenderer(threaded: true);
         using var reference = new Core.Video.SoftwareGsRenderer();
+        foreach (uint psm in new uint[] { 0x13, 0x14 })
         foreach (uint zFormat in new uint[] { 2, 10 })
         foreach (bool blend in new[] { false, true })
         foreach (uint texture in new uint[] { 0x3000, 0, 0x2000 })
@@ -432,9 +487,9 @@ internal static unsafe class Program
                 gs.WriteInternalRegister(0, blend ? 0x5Bul : 0x1Bul);
                 foreach (uint mode in new uint[] { 0, 1, 2, 3 })
                 {
-                    gs.WriteInternalRegister(6, texture | (4ul << 14) | (0x14ul << 20) |
+                    gs.WriteInternalRegister(6, texture | (4ul << 14) | ((ulong)psm << 20) |
                         (8ul << 26) | (8ul << 30) | ((ulong)mode << 34) | (0x3800ul << 37) |
-                        (3ul << 56) | (1ul << 61));
+                        ((ulong)(mode & 1) << 55) | (3ul << 56) | (1ul << 61));
                     void Vertex(int x, int y, float q, uint depth)
                     {
                         uint s = BitConverter.SingleToUInt32Bits(q * (x / 216f - 0.1f));
@@ -457,7 +512,7 @@ internal static unsafe class Program
             }
             if (texture != 0x3000 || Environment.GetEnvironmentVariable("EUTHEREMOTION_REQUIRE_GPU") == "1")
                 AssertEq(fast.GpuBatchCount, texture == 0x3000 ? 4L : 0L, "GPU eligibility and alias check");
-            Assert(fast.Vram.SequenceEqual(reference.Vram), $"Read-only Z format {zFormat}, blend {blend}, TEX {texture:X}");
+            Assert(fast.Vram.SequenceEqual(reference.Vram), $"PSM {psm:X}, read-only Z format {zFormat}, blend {blend}, TEX {texture:X}");
         }
     }
 
@@ -1003,6 +1058,7 @@ internal static unsafe class Program
         Run("GS incremental edges and exact color division", TestTriangleColor);
         Run("CDVD fixed RTC and BCD output", TestFixedRtc);
         Run("GS clipped band edges and threshold", TestGsBandEdges);
+        Run("GS full queue blocks and changing triangle blend modes", TestGsQueueBoundary);
         Run("GS parallel bands, order and alias fallback", TestGsBands);
         Run("GS threaded command ordering, IRQ, reset and shutdown", TestGsQueue);
         Run("GS depth blocks and alias fallback", TestGsDepthBlocks);

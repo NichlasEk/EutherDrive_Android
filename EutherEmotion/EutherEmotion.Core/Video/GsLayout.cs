@@ -13,7 +13,7 @@ internal static class GsLayout
     private static readonly ushort[] Index4 = Build(128, 128, 32, 16, 1);
 
     // Same page permutations for the OpenCL palette kernel.
-    internal static ushort[] PaletteMaps() => [.. Color32, .. Color16, .. Color16S, .. Index4];
+    internal static ushort[] PaletteMaps() => [.. Color32, .. Color16, .. Color16S, .. Index4, .. Index8];
 
     private static ushort[] Build(int width, int height, int bw, int bh, int size, bool alternate = false)
     {

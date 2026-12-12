@@ -937,3 +937,84 @@ krav på GPU, två processorer utan hårdvaruintrinsics samt OpenCL aktiverat
 med saknad drivrutin. PS2-bygget gav noll varningar och fel. UI-bygget gav
 504 varningar och noll fel. PS2-kärnans SHA-256 var identisk i UI och
 adapterprovet. Ingen ny körning i öppet fönster eller på Android ingår.
+
+## 2026-12-12 – Färre överföringar och delad PSMT8-palett
+
+Jag instrumenterade OpenCL-anropen lokalt i f7459729 och lade till
+`clFinish` före återläsningen för att mäta väntan separat. På det sena
+GS-spåret från Gradius V, bildruta 3 701–3 770, fick jag följande
+medianer för 210 grupper på RTX 4090.
+
+| Moment | Tid per grupp |
+| --- | ---: |
+| Ladda upp ytor och trianglar | 535 µs |
+| Starta GPU-beräkningen och vänta tills den är klar | 43 µs |
+| Läs tillbaka bildytan | 328 µs |
+| Kopiera resultatet till emulerat VRAM | 206 µs |
+
+Tiderna inkluderar värdprogrammets anrop och väntan. Den extra
+synkroniseringen användes bara i mätbygget.
+
+Alla tre PSMT4-grupper per bildruta läste samma ytor. Den första gränsen
+uppstod när spelet slog på additiv blandning, den andra när kön fyllde
+ett block med 2 048 kommandon. Nu följer blandningsflaggan med varje
+triangel. När ALPHA ändras avslutas gruppen om tidigare trianglar skulle
+påverkas. Fulla köblock kan fortsätta samma grupp tills ritläget ändras,
+triangellistan fylls eller VBlank eller Flush avslutar den. En explicit
+avslutning fungerar även när sista blocket är precis fullt.
+
+På de 70 bildrutorna minskade antalet PSMT4-körningar från 210 till 70.
+Per bildruta gick överföringen av bildyta i båda riktningarna, djup och
+textur från 8,30 till 2,77 MiB för det lagret, exklusive triangeldata.
+
+En andra grupp med PSMT8 kan nu använda grafikkortet när alla hörn har
+samma färg och alla trianglar använder samma blandningsläge. Då skuggas
+256 palettvärden en gång med rätt indexordning för CSM1 eller CSM2.
+CPU:ns parallella ritning använder också den förberedda paletten.
+På det sena spåret tillkom 70 sådana GPU-körningar, totalt 140.
+
+### Hela spelet med samma skriptade inmatning
+
+Ps2Adapter med OpenCL på Linux x64 utan öppet fönster, en körning per
+version. Referensen kördes först.
+
+| Version | Bildruta 2 001–2 500 | Bildruta 3 401–3 700 | Totalt 3 800 bildrutor | GPU-grupper |
+| --- | ---: | ---: | ---: | ---: |
+| f7459729 | 15,50 s (32,3/s) | 15,70 s (19,1/s) | 114,75 s | 1 537 |
+| Samlad ritning och PSMT8 | 14,76 s (33,9/s) | 17,66 s (17,0/s) | 118,98 s | 942 |
+
+Båda körningarna matchade samtliga 38 tidigare BGRA-stickprov bytevis,
+SHA-256 för alla PCM-intervall och XGKICK-räknarna. Under slutet av
+den andra körningen belastade en annan länkning ungefär 14 logiska
+processorer. Tidsprovet kan därför inte isolera ändringens effekt på
+hela spelet.
+
+62 av 62 tester gick igenom med standardval, krav på GPU, två processorer
+utan SIMD samt med OpenCL aktiverat och drivrutinen dold. Nya tester täcker
+PRIM och PRMODE, ALPHA-byte efter blandning, exakt fulla köblock vid
+VBlank och Flush samt PSMT8 med båda palettordningarna och Z16-varianterna.
+
+### Upprepade grafikprov
+
+Det sena GS-spåret kördes med OpenCL i ordningen gammal, ny, ny, gammal.
+Varje process ritade samma 70 bildrutor tre gånger. Samtliga tolv prov
+gav identisk SHA-256 över samtliga VRAM-avläsningar och identiskt slutminne.
+Tid för att beräkna kontrollsumman ingår inte.
+
+| Version | Första provet per process | Fyra varma prov | Median varm |
+| --- | --- | --- | ---: |
+| f7459729 | 2 654 och 2 573 ms | 2 345, 2 372, 2 387, 2 486 ms | 2 379 ms |
+| Samlad ritning och PSMT8 | 2 391 och 2 443 ms | 2 083, 2 133, 2 025, 2 039 ms | 2 061 ms |
+
+Tiden för GS-kommandona minskade med 13,4 procent i median efter
+uppvärmning. Testet omfattar enbart grafiken. PS2-lösningen byggde utan
+varningar och fel. UI-bygget hade 504 varningar och noll fel. SHA-256 för
+PS2-kärnan i UI matchade den som användes i adapterprovet.
+
+Efter att länkningen var klar kördes samma nya binär och inmatning igen.
+Banstarten tog 15,39 s (32,5 bilder/s), den tunga delen 14,34 s
+(20,9 bilder/s) och hela körningen 110,63 s. Även omtestet gav 942
+GPU-grupper, samma 38 bildstickprov, ljud och XGKICK-räknare.
+Menyspåret och det tidiga GS-spåret stämde också för hela VRAM och
+slutminnet. Spridningen mellan körningarna gör att grafikprovet ger
+säkrare stöd för en tidsvinst än de enskilda mätningarna av hela spelet.

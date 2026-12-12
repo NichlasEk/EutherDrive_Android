@@ -19,6 +19,7 @@ public sealed partial class SoftwareGsRenderer
         public int X0, Y0, X1, Y1, X2, Y2, Sign, Area, Min0, Min1, Min2;
         public uint Z0, Z1, Z2;
         public float S0, T0, Q0, S1, T1, Q1, S2, T2, Q2;
+        public int Additive;
         public fixed uint Colors[16];
     }
 
@@ -26,19 +27,17 @@ public sealed partial class SoftwareGsRenderer
     private struct PaletteState
     {
         public uint Fb, Zb, Tex;
-        public int Stride, ZMap, Tw, Th, TexStride, Additive, Count, Top;
+        public int Stride, ZMap, Tw, Th, TexStride, Count, Top, EightBit;
     }
 
     // Called only after IndependentRows proved non-overlap and page bounds.
     private unsafe bool TryGpuPalette(int ctx)
     {
         if (!_useGpu || _estimatedPixels < 65536 || (EffectivePrim & 0x110) != 0x10 ||
-            _texPsm[ctx] != 0x14 || _testReg[ctx] != 0x5000D || !_zbufMask[ctx] ||
+            (_texPsm[ctx] != 0x14 && !_usePalette8) || _testReg[ctx] != 0x5000D || !_zbufMask[ctx] ||
             _zFormat[ctx] is not (0x32 or 0x3A) || _fbMask[ctx] != 0xFF000000) return false;
-        bool blend = (EffectivePrim & 0x40) != 0;
-        if (blend && (byte)_alphaReg[ctx] != 0x48) return false;
+        if (_batchBlends && (byte)_alphaReg[ctx] != 0x48) return false;
 
-        static uint Color(Vertex v) => PackRgba(v.R, v.G, v.B, v.A);
         // Keep STQ finite even after weighting, and conversion in Int32 range.
         static bool Safe(Vertex v) => v.Q is >= 1e-12f and <= 1e12f &&
             MathF.Abs(v.S) <= 128 * v.Q && MathF.Abs(v.T) <= 128 * v.Q;
@@ -63,6 +62,7 @@ public sealed partial class SoftwareGsRenderer
                 var (a, b, c) = (t.A, t.B, t.C);
                 PaletteTriangle p = new()
                 {
+                    Additive = t.Blend ? 1 : 0,
                     Left = t.Left, Right = t.Right, Top = t.Top, Bottom = t.Bottom,
                     X0 = a.X, Y0 = a.Y, X1 = b.X, Y1 = b.Y, X2 = c.X, Y2 = c.Y,
                     Sign = t.Flip ? -1 : 1, Area = (int)t.Area,
@@ -74,7 +74,7 @@ public sealed partial class SoftwareGsRenderer
                     S1 = b.S, T1 = b.T, Q1 = b.Q,
                     S2 = c.S, T2 = c.T, Q2 = c.Q
                 };
-                ShadePalette(ctx, c, new Span<uint>(p.Colors, 16), blend);
+                if (!_usePalette8) ShadePalette(ctx, c, new Span<uint>(p.Colors, 16), t.Blend);
                 _gpu.Triangles[i] = p;
             }
             _gpu.Draw(_vram, _right, _bottom, new PaletteState
@@ -82,8 +82,8 @@ public sealed partial class SoftwareGsRenderer
                 Fb = _fbBase[ctx], Zb = _zbufBase[ctx], Tex = _texBase[ctx],
                 Stride = _fbWidth[ctx] >> 6, ZMap = _zFormat[ctx] == 0x32 ? 2048 : 6144,
                 Tw = _texWidth[ctx], Th = _texHeight[ctx], TexStride = _texBufWidth[ctx] >> 7,
-                Additive = blend ? 1 : 0, Count = _triangleCount, Top = _top
-            });
+                Count = _triangleCount, Top = _top, EightBit = _usePalette8 ? 1 : 0
+            }, _palette8);
             _gpuBatches++;
             return true;
         }
@@ -102,7 +102,7 @@ public sealed partial class SoftwareGsRenderer
     {
         public readonly PaletteTriangle[] Triangles = new PaletteTriangle[capacity];
         private readonly byte[] _result = new byte[VramSize];
-        private nint _context, _queue, _program, _kernel, _ram, _maps, _batch;
+        private nint _context, _queue, _program, _kernel, _ram, _maps, _batch, _colors;
 
         private static void Check(int error, [System.Runtime.CompilerServices.CallerArgumentExpression("error")] string? call = null)
         {
@@ -136,9 +136,11 @@ public sealed partial class SoftwareGsRenderer
             _maps = Buffer(maps.Length * 2);
             fixed (ushort* ptr = maps) Upload(_maps, 0, maps.Length * 2, ptr);
             _batch = Buffer(Triangles.Length * sizeof(PaletteTriangle));
+            _colors = Buffer(256 * sizeof(uint));
             SetBuffer(0, _ram);
             SetBuffer(1, _maps);
             SetBuffer(2, _batch);
+            SetBuffer(4, _colors);
         }
 
         private nint Buffer(int size)
@@ -154,12 +156,14 @@ public sealed partial class SoftwareGsRenderer
         private void Upload(nint buffer, uint offset, int size, void* src) =>
             Check(clEnqueueWriteBuffer(_queue, buffer, 1, offset, (nuint)size, src, 0, 0, 0));
 
-        public void Draw(byte[] ram, int right, int bottom, PaletteState g)
+        public void Draw(byte[] ram, int right, int bottom, PaletteState g, uint[] palette8)
         {
             int columns = (right >> 6) + 1;
             int bytes = ((bottom >> 5) * g.Stride + columns) * 8192;
             int zBytes = ((bottom >> 6) * g.Stride + columns) * 8192;
-            int texBytes = (((g.Th - 1) >> 7) * g.TexStride + ((g.Tw - 1) >> 7) + 1) * 8192;
+            if (g.EightBit != 0)
+                fixed (uint* colors = palette8) Upload(_colors, 0, 256 * sizeof(uint), colors);
+            int texBytes = (((g.Th - 1) >> (g.EightBit != 0 ? 6 : 7)) * g.TexStride + ((g.Tw - 1) >> 7) + 1) * 8192;
             fixed (byte* src = ram)
             {
                 Upload(_ram, g.Fb, bytes, src + g.Fb);
@@ -179,6 +183,7 @@ public sealed partial class SoftwareGsRenderer
 
         public void Dispose()
         {
+            if (_colors != 0) clReleaseMemObject(_colors);
             if (_batch != 0) clReleaseMemObject(_batch);
             if (_maps != 0) clReleaseMemObject(_maps);
             if (_ram != 0) clReleaseMemObject(_ram);
