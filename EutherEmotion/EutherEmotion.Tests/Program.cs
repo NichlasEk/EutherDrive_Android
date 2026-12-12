@@ -1253,6 +1253,62 @@ internal static unsafe class Program
         }
     }
 
+    private static void TestVuSharedInputs()
+    {
+        const uint code = 0x11008000, data = 0x1100C000;
+        foreach (bool jit in new[] { false, true })
+        {
+            using var ps2 = new Ps2System();
+            var vu = ps2.Vu1;
+            vu.UseJit = jit;
+            uint slot = 0;
+            void Pair(uint lower, uint upper)
+            {
+                ps2.Bus.Write32(code + slot * 8, lower);
+                ps2.Bus.Write32(code + slot * 8 + 4, upper);
+                slot++;
+            }
+
+            // VF1 holds (3,4,0,9). Both stores must see the input to the paired multiply.
+            const uint mul = 0x01E0085E; // MULi vf1,vf1,I
+            Pair(0x03E00800, mul); // SQ vf1,0(vi0)
+            Pair(0x81E10B7D, mul); // SQI vf1,(vi1++)
+            Pair(0x80000F3F, mul); // ERLENG vf1
+            Pair(0x81E5067C, 0x2FF); // MFP vf5
+            Pair(0x80600FBD, mul); // ERSQRT vf1.w
+            Pair(0x81E6067C, 0x2FF); // MFP vf6
+            Pair(0x80400FFE, 0x2FF); // EEXP vf1.z
+            Pair(0x81E7067C, 0x2FF); // MFP vf7
+            Pair(0x8000033C, 0x01E009FE); // MULAi vf1,I
+            Pair(0x8000033C, 0x01E008E7); // MSUBi vf3,vf1,I
+            Pair(0x8000033C, 0x01E00921); // MADDq vf4,vf1,Q
+            Pair(0x8000033C, 0x400002FF); // E terminates the compiled prefix.
+            Pair(0x8000033C, 0x2FF);
+            var start = Vector128.Create(3f, 4f, 0f, 9f);
+            for (int i = 0; i < 135; i++)
+            {
+                vu.Vf[1] = start;
+                vu.Vi[1] = 1;
+                vu.I = 2;
+                vu.Q = 3;
+                vu.Acc = Vector128.Create(-1f);
+                vu.ExecuteMicro(0, 0, 0, (int)slot);
+            }
+            Assert(ps2.Bus.Read128(data) == start.AsUInt32(), "SQ reads old VF");
+            Assert(ps2.Bus.Read128(data + 16) == (start * 2).AsUInt32(), "SQI reads old VF");
+            AssertEq(vu.Vi[1], (ushort)2, "SQI increments once");
+            Assert(vu.Vf[1] == start * 16, "upper writes survive lower reads");
+            Assert(vu.Vf[5] == Vector128.Create(1f / 20), "reciprocal XYZ length");
+            Assert(vu.Vf[6] == Vector128.Create(1f / MathF.Sqrt(72)), "reciprocal sqrt of old W");
+            Assert(vu.Vf[7] == Vector128.Create(1f), "exp of zero");
+            Assert(vu.Acc == start * 32, "MULAi");
+            Assert(vu.Vf[3] == Vector128<float>.Zero, "MSUBi");
+            Assert(vu.Vf[4] == start * 80, "MADDq");
+            if (jit && System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeCompiled && BitConverter.IsLittleEndian)
+                Assert(vu.CompiledPairs > 0, "shared operands reached compiled execution");
+        }
+    }
+
     private static void TestVuVectorCompiler()
     {
         using var compiled = new Ps2System();
@@ -1913,6 +1969,7 @@ internal static unsafe class Program
         Run("GIF PACKED XYZF2 keeps Y independent of Z", TestGifPackedXyzf);
         Run("GIF PACKED 128-bit RGBAQ & XYZ2 unpacking", TestGifPackedMode);
         Run("VIF1 packed vectors, skip, fill and mask", TestVifUnpack);
+        Run("VU1 simultaneous operands and scalar arithmetic", TestVuSharedInputs);
         Run("VU1 compiled vector functions and integer transfers", TestVuVectorCompiler);
         Run("VU1 compiled loops, delay replacement and partial budgets", TestVuCompiledLoop);
         Run("VU1 compiled pairs, delay budget and code replacement", TestVuCompiler);

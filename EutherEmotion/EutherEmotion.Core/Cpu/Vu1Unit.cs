@@ -128,16 +128,20 @@ public sealed unsafe partial class Vu1Unit
             uint successor = branchTarget != NoBranch ? branchTarget & 0x3FF8u : nextPc;
             branchTarget = NoBranch;
             AdvanceMac();
-            if ((upper & 0x7FF) != 0x2FF) ExecuteUpper(upper); // Upper NOP
+            int shared = SharedSource(upper, lower);
+            if (shared != 0)
+                ExecuteSharedPair(upper, lower, shared);
+            else if ((upper & 0x7FF) != 0x2FF)
+                ExecuteUpper(upper);
             if (iBit)
             {
                 I = BitConverter.UInt32BitsToSingle(lower);
             }
-            else if (lower < 0x04000000u) // LQ and SQ
+            else if (shared == 0 && lower < 0x04000000u) // LQ and SQ
             {
                 ExecuteQuad(lower);
             }
-            else if (lower != 0x8000033C) // MOVE vf0, vf0
+            else if (shared == 0 && lower != 0x8000033C) // MOVE vf0, vf0
             {
                 if ((lower & 0xFE0007FFu) == 0x800006FCu) // XGKICK
                 {
@@ -161,6 +165,39 @@ public sealed unsafe partial class Vu1Unit
         Pc = pc; // MSCNT resumes after the E delay pair.
         MicroInstructionsExecuted = initialCount + executed;
         if (!ended) StepLimitHits++;
+    }
+
+    // Both halves read the register file before either writes. Detect lower
+    // stores and scalar operations that consume the upper destination.
+    private static int SharedSource(uint upper, uint lower)
+    {
+        if ((upper & 0x80000000) != 0 || (upper & 0x01E00000) == 0) return 0;
+        uint op = lower & 0xFE0007FF;
+        bool store = (lower >> 25) == 1;
+        if (!store && op is not (0x8000037D or 0x8000037F or 0x800003FC
+            or 0x800003BC or 0x800003BD or 0x800003BE
+            or 0x8000073F or 0x800007BD or 0x800007BE or 0x800007FE)) return 0;
+
+        int dest = (int)(upper >> 6) & 31;
+        if ((upper & 63) >= 60)
+        {
+            uint special = ((upper >> 4) & 0x7C) | (upper & 3);
+            if (special is not (>= 0x10 and <= 0x17 or 0x1D)) return 0;
+            dest = (int)(upper >> 16) & 31;
+        }
+        if (op != 0x800003BD && dest == ((lower >> 11) & 31)) return dest;
+        return op is 0x800003BC or 0x800003BD or 0x800003BE && dest == ((lower >> 16) & 31) ? dest : 0;
+    }
+
+    private void ExecuteSharedPair(uint upper, uint lower, int dest)
+    {
+        var before = Vf[dest];
+        ExecuteUpper(upper);
+        var after = Vf[dest];
+        Vf[dest] = before;
+        if ((lower >> 25) == 1) ExecuteQuad(lower);
+        else ExecuteLower(lower, 0);
+        Vf[dest] = after;
     }
 
     // VU destination bits run from X (bit 3) to W (bit 0).
@@ -266,6 +303,12 @@ public sealed unsafe partial class Vu1Unit
             case 0x1E: WriteArithmetic(fd, s * Vector128.Create(I), dest); break; // MULi
             case 0x20: WriteArithmetic(fd, s + Vector128.Create(Q), dest); break; // ADDq
             case 0x22: WriteArithmetic(fd, s + Vector128.Create(I), dest); break; // ADDi
+            case 0x21: WriteArithmetic(fd, Acc + s * Vector128.Create(Q), dest); break;
+            case 0x23: WriteArithmetic(fd, Acc + s * Vector128.Create(I), dest); break;
+            case 0x24: WriteArithmetic(fd, s - Vector128.Create(Q), dest); break;
+            case 0x25: WriteArithmetic(fd, Acc - s * Vector128.Create(Q), dest); break;
+            case 0x26: WriteArithmetic(fd, s - Vector128.Create(I), dest); break;
+            case 0x27: WriteArithmetic(fd, Acc - s * Vector128.Create(I), dest); break;
             case 0x28: WriteArithmetic(fd, s + t, dest); break;
             case 0x29: WriteArithmetic(fd, Acc + s * t, dest); break;
             case 0x2A: WriteArithmetic(fd, s * t, dest); break;
@@ -302,6 +345,19 @@ public sealed unsafe partial class Vu1Unit
                     case >= 0x0C and <= 0x0F: // MSUBAbc
                         WriteAcc(Acc - s * Vector128.Create(t.GetElement((int)op2 & 3)), dest);
                         break;
+                    case 0x1C: WriteAcc(s * Vector128.Create(Q), dest); break;
+                    case 0x1D: WriteVf(ft, Vector128.Abs(s), dest); break;
+                    case 0x1E: WriteAcc(s * Vector128.Create(I), dest); break;
+                    case 0x20: WriteAcc(s + Vector128.Create(Q), dest); break;
+                    case 0x21: WriteAcc(Acc + s * Vector128.Create(Q), dest); break;
+                    case 0x22: WriteAcc(s + Vector128.Create(I), dest); break;
+                    case 0x23: WriteAcc(Acc + s * Vector128.Create(I), dest); break;
+                    case 0x24: WriteAcc(s - Vector128.Create(Q), dest); break;
+                    case 0x25: WriteAcc(Acc - s * Vector128.Create(Q), dest); break;
+                    case 0x26: WriteAcc(s - Vector128.Create(I), dest); break;
+                    case 0x27: WriteAcc(Acc - s * Vector128.Create(I), dest); break;
+                    case 0x29: WriteAcc(Acc + s * t, dest); break;
+                    case 0x2D: WriteAcc(Acc - s * t, dest); break;
                     case 0x2C: WriteAcc(s - t, dest); break;
                     case 0x28: WriteAcc(s + t, dest); break;
                     case 0x2A: WriteAcc(s * t, dest); break;
@@ -552,6 +608,22 @@ public sealed unsafe partial class Vu1Unit
                             }
                             case 0x64: // MFP
                                 WriteVf(ft, Vector128.Create(P), dest);
+                                break;
+                            case 0x73: // ERLENG
+                            {
+                                var squared = Vf[fs] * Vf[fs];
+                                float length = MathF.Sqrt(squared.GetElement(0) + squared.GetElement(1) + squared.GetElement(2));
+                                P = length == 0 ? 0 : 1f / length;
+                                break;
+                            }
+                            case 0x79: // ERSQRT
+                            {
+                                float input = Vf[fs].GetElement((int)(dest & 3));
+                                P = input > 0 ? 1f / MathF.Sqrt(input) : input;
+                                break;
+                            }
+                            case 0x7E: // EEXP
+                                P = MathF.Exp(-Vf[fs].GetElement((int)(dest & 3)));
                                 break;
                             case 0x7A: // ERCPR
                             {

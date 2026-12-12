@@ -2001,3 +2001,32 @@ primitiver och VU1 XGKICK till och med 3840. Ett prov hade neutral
 spak och det andra högerutslag från 3840. Vid 3860 var antalet
 primitiver 19186328 respektive 19186580. Styrningen påverkar körningen,
 men korrekt rörelse och träffar har ännu inte bekräftats visuellt.
+
+## 2026-12-12 – VU1 i första striden i God of War II
+
+Baslinje 300bdbd4. I en lokal återspelning kring bildruta 4080 kördes
+2213 sparade VU1-anrop. Det sista ofullständiga anropets GS-kommandon
+behölls från originalkörningen. Före ändringarna matchade samtliga
+419115 registerskrivningar baslinjen byte för byte. Bland de körda
+instruktionerna fanns 53986 övre och 9719 undre instruktioner vars
+operationer saknade implementation.
+
+Ändringen lägger till skalära operationer med I och Q, ackumulatorformer,
+ABS samt ERLENG, ERSQRT och EEXP. Vid överlappande register läser
+lagringar och skalära beräkningar det tidigare vektorvärdet. EEXP är en
+approximation med MathF.Exp. Fördröjningen innan resultatet i P blir
+tillgängligt återstår att modellera. Referens för
+[VU-instruktionerna och EFU-tabellerna](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/VUops.cpp).
+
+Den fullständiga GPU-körningen kom förbi menyn och in i striden.
+Vid 4080 syntes livmätaren och instruktionerna. I scenen syntes mer
+ljus och fler färger, men utdragna trianglar täckte fortfarande figuren.
+Ett separat diagnostiskt prov med fördröjd start av rastreringen gav
+samma bild vid 4080. Att filtrera stora trianglar tog även bort giltig
+grafik och ingår inte. Nästa prov bör spåra positionerna före projektion
+och kontrollera när VU1 läser flaggor och divisionsresultat.
+
+90 tester passerade med obligatorisk GPU samt med CPU och
+DOTNET_EnableHWIntrinsic=0. Den nya kontrollen kör både tolken och
+kompilerade instruktionspar. Gradius V matchade tidigare bildbuffertar
+vid 300, 400 och 500.

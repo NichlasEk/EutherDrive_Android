@@ -96,6 +96,19 @@ public sealed unsafe partial class Vu1Unit
             pc = (pc + 8) & 0x3FF8;
             il.Emit(OpCodes.Ldarg_0);
             il.Emit(OpCodes.Call, ((Action)AdvanceMac).Method);
+            int shared = SharedSource(upper, lower);
+            if (shared != 0)
+            {
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Ldc_I4, (int)upper);
+                il.Emit(OpCodes.Ldc_I4, (int)lower);
+                il.Emit(OpCodes.Ldc_I4, shared);
+                il.Emit(OpCodes.Call, ((Action<uint, uint, int>)ExecuteSharedPair).Method);
+                il.Emit(OpCodes.Ldarg_0);
+                il.Emit(OpCodes.Call, ((Action)ClearZero).Method);
+                first = false;
+                continue;
+            }
             if ((upper & 0x7FF) != 0x2FF && !EmitVector(il, upper)) Emit(ExecuteUpper, upper);
             // After the first pair VI0 can only change on an integer write
             // or an address increment. Unknown lower operations always reset it.
@@ -187,12 +200,12 @@ public sealed unsafe partial class Vu1Unit
             il.Emit(OpCodes.Call, ((Action<uint, Vec, int, uint>)ConvertVector).Method);
             return true;
         }
-        if (acc && op is not (<= 15 or >= 0x18 and <= 0x1B or 0x28 or 0x2A or 0x2C)) return false;
+        if (acc && op is not (<= 15 or >= 0x18 and <= 0x1C or 0x1E or >= 0x20 and <= 0x2A or 0x2C or 0x2D)) return false;
         Func<Vec, Vec, Vec>? operation = op switch
         {
             <= 3 or 0x20 or 0x22 or 0x28 => Vector128.Add,
-            <= 7 or 0x2C => Vector128.Subtract,
-            <= 15 or >= 0x18 and <= 0x1C or 0x1E or 0x29 or 0x2A or 0x2D => Vector128.Multiply,
+            <= 7 or 0x24 or 0x26 or 0x2C => Vector128.Subtract,
+            <= 15 or >= 0x18 and <= 0x1C or 0x1E or 0x21 or 0x23 or 0x25 or 0x27 or 0x29 or 0x2A or 0x2D => Vector128.Multiply,
             >= 0x10 and <= 0x13 or 0x1D or 0x2B => Vector128.Max,
             >= 0x14 and <= 0x17 or 0x1F or 0x2F => Vector128.Min,
             _ => null
@@ -200,10 +213,10 @@ public sealed unsafe partial class Vu1Unit
         if (operation == null) return false;
         bool setsMac = op is not (>= 0x10 and <= 0x17 or 0x1D or 0x1F or 0x2B or 0x2F);
         if (!acc && !setsMac && fd == 0) return true;
-        bool multiplyAdd = op is >= 8 and <= 11 or 0x29;
+        bool multiplyAdd = op is >= 8 and <= 11 or 0x21 or 0x23 or 0x29;
         il.Emit(OpCodes.Ldarg_0);
         if (!acc) il.Emit(OpCodes.Ldc_I4, fd);
-        bool multiplySubtract = op is >= 12 and <= 15 or 0x2D;
+        bool multiplySubtract = op is >= 12 and <= 15 or 0x25 or 0x27 or 0x2D;
         if (multiplyAdd || multiplySubtract) Load(nameof(Acc));
         Register(fs);
         if (op < 0x1C)
@@ -212,7 +225,7 @@ public sealed unsafe partial class Vu1Unit
             il.Emit(OpCodes.Ldc_I4, op & 3);
             il.Emit(OpCodes.Call, ((Func<Vec, int, float>)Vector128.GetElement).Method);
         }
-        else if (op < 0x28) Load(op is 0x1C or 0x20 ? nameof(Q) : nameof(I));
+        else if (op < 0x28) Load(op is 0x1C or 0x20 or 0x21 or 0x24 or 0x25 ? nameof(Q) : nameof(I));
         else Register(ft);
         if (op < 0x28) il.Emit(OpCodes.Call, ((Func<float, Vec>)Vector128.Create).Method);
         il.Emit(OpCodes.Call, operation.Method);
