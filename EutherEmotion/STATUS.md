@@ -2,7 +2,7 @@
 
 **Senast uppdaterad:** 2026-12-12<br>
 **Branch:** `main`  
-**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **68/68** enhetstester gröna.
+**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **69/69** enhetstester gröna.
 
 ---
 
@@ -13,7 +13,8 @@
 - **Prestanda i Gradius V** med adaptiv JIT och trådad mjukvaru-GS på Linux x64 nådde 34,7 emulerade bildrutor/s i början av banan och 18,1 i det tyngre avsnittet vid bildruta 3 401–3 700. Adapterprovet utan öppet fönster tog 113,74 s för 3 800 bildrutor. Se [mätningarna](EXPERIMENT.md).
 - **VU1-JIT** genererar SIMD-operationer direkt och körde 87 procent av instruktionsparen i kompilerade block i Gradius V. Det syntetiska VU1-provet tog cirka 105 ms mot 270 ms tidigare.
 - **Valbar OpenCL-rendering på Linux** med `EUTHEREMOTION_GPU=1` återanvänder oförändrade ytor. Uppladdning av ytdata minskade 54 procent i det tunga grafikspåret. CPU är standard för GS.
-- **Indexerade trianglar med Z16 och Z16S** använder förberäknade kolumnadresser på CPU. På datorer med Vector256 beräknar mjukvaru-GS åtta texturkoordinatpar samtidigt för rader från 16 pixlar. I Gradius V med OpenCL på RTX 4090 utan fönster tog 3 800 bildrutor 108,94 s. Banstarten nådde 34,6 bilder/s och det tunga avsnittet 22,4. Tiderna varierade mellan kontrollkörningarna. Se [mätningarna](EXPERIMENT.md).
+- **Indexerade trianglar med Z16 och Z16S** använder förberäknade kolumnadresser på CPU. På datorer med Vector256 beräknar mjukvaru-GS åtta texturkoordinatpar samtidigt för rader från 16 pixlar.
+- **EE-JIT** återgår till kompilerade block efter tolkade hopp och prioriterar återkommande loopar. I Gradius V med OpenCL på RTX 4090 utan fönster tog 3 800 bildrutor 96,85 s mot 102,99 s i kontrollen. Banstarten nådde 41,6 bilder/s och det tunga avsnittet 23,0. Se [mätningarna](EXPERIMENT.md).
 - **EutherDrive-integration:** `Ps2Adapter` är kopplad i `EutherDrive.Core` och `EutherDrive.UI` med stöd för `.elf`, `.iso` (med automatisk BIOS-detektering) och 4 MB PS2 BIOS `.bin`.
 
 ---

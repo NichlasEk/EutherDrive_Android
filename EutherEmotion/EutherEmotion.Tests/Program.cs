@@ -1381,6 +1381,7 @@ internal static unsafe class Program
         Run("SPU2 48-voice PS-ADPCM decoder & stereo mixer", TestSpu2Adpcm);
         Run("SIO2 DualShock 2 Port 0 controller protocol", TestDualShock2Sio2);
         Run("EE JIT jumps, links and conditional transfers", TestJitTransfers);
+        Run("EE JIT returns to hot code after interpreted jumps", TestJitReentry);
         Run("EE JIT partial slices, trace and code changes", TestJitSlices);
         Run("EE JIT store loop and code alias", TestJitStoreLoop);
         Run("EE JIT quadword loop and delay slot", TestJitQuadwordLoop);
@@ -1992,6 +1993,69 @@ internal static unsafe class Program
         cpu.State.WriteGprU64(8, entry & 0x1FFFFFFF);
         ps2.Jit.RunBlock(4);
         AssertEq(cpu.State.ReadGprS32(10), 7, "Re-fetch after aliased delay-slot store");
+    }
+
+    private static void TestJitReentry()
+    {
+        using var ps2 = new Ps2System();
+        const uint loop = 0x100000, cold = loop + 0x400;
+        var cpu = ps2.Ee;
+        var reference = new EeInterpreter(ps2.Bus);
+        ps2.Bus.Write32(loop, EncodeI(9, 8, 8, 1));
+        ps2.Bus.Write32(loop + 4, EncodeI(4, 0, 0, -2));
+        ps2.Bus.Write32(loop + 8, EncodeI(9, 9, 9, -1));
+        ps2.Bus.Write32(cold, 0x08000000 | (loop >> 2));
+        ps2.Bus.Write32(cold + 4, EncodeI(9, 8, 8, 7));
+
+        void Compare(int budget)
+        {
+            reference.State = cpu.State;
+            for (int i = 0; i < budget; i++) reference.Step();
+            AssertEq(ps2.Jit.RunBlock(budget), budget, "Re-entry budget");
+            EeState actual = cpu.State, expected = reference.State;
+            Assert(new ReadOnlySpan<byte>(&actual, sizeof(EeState)).SequenceEqual(
+                new ReadOnlySpan<byte>(&expected, sizeof(EeState))), $"Re-entry state after {budget} instructions");
+        }
+
+        cpu.Reset(loop);
+        for (int i = 0; i < 32; i++) Compare(3);
+        long compiled = ps2.Jit.CompiledInstructions;
+        cpu.Reset(cold);
+        Compare(65);
+        AssertEq(ps2.Jit.CompiledInstructions - compiled, 63L, "Cold jump and delay stay interpreted");
+        cpu.Reset(cold);
+        Compare(1);
+        Compare(65);
+        AssertEq(ps2.Jit.CompiledInstructions - compiled, 126L, "Resume after pending delay slot");
+
+        // A write via another mapping must invalidate the cached destination.
+        ps2.Bus.Write32(0x80000000 | loop, EncodeI(9, 8, 8, 5));
+        cpu.Reset(cold);
+        Compare(65);
+        AssertEq(ps2.Jit.CompiledBlockCount, 0, "Stale target removed");
+        cpu.Reset(loop);
+        for (int i = 0; i < 32; i++) Compare(3);
+        ps2.Jit.InvalidateAll();
+        compiled = ps2.Jit.CompiledInstructions;
+        cpu.Reset(cold);
+        Compare(65);
+        AssertEq(ps2.Jit.CompiledInstructions, compiled, "Invalidated target stays cold");
+
+        // Two different loops that map to the same direct slot must still
+        // select the correct code and reuse their backing cache entries.
+        const uint other = 0x140004;
+        ps2.Bus.Write32(other, EncodeI(9, 8, 8, 13));
+        ps2.Bus.Write32(other + 4, EncodeI(4, 0, 0, -2));
+        ps2.Bus.Write32(other + 8, EncodeI(9, 9, 9, 3));
+        ps2.Jit.InvalidateAll();
+        int generated = ps2.Jit.BlocksGenerated;
+        foreach (uint entry in new[] { loop, other, loop })
+        {
+            cpu.Reset(entry);
+            for (int i = 0; i < 32; i++) Compare(3);
+        }
+        AssertEq(ps2.Jit.BlocksGenerated - generated, 2, "Reuse displaced block");
+        AssertEq(ps2.Jit.CompiledInstructions - compiled, 9L, "All three runs reached compiled code");
     }
 
     private static void TestJitSlices()

@@ -1349,3 +1349,68 @@ pixelrutinen med bredderna 15, 16, 17, 127, 257 och 2 048 samt två
 texturformat med extra avstånd mellan sidraderna. PS2-lösningen byggde
 utan varningar eller fel. UI byggde med 504 varningar och noll fel.
 Kärnans SHA-256 matchade spelprovet. Android ingick inte i försöket.
+
+## 2026-12-12 – Återgång från EE-tolken till kompilerade block
+
+I en separat instrumenterad körning av `1d9c4f37` fylldes EE-JIT:s
+8 192 platser för kompilerade block mellan bildruta 3 500 och 3 600.
+Mellan 3 201 och 3 300 körde tolken 64,9 miljoner instruktioner. Av dessa
+låg 57,2 miljoner i återstoden av tidsintervall där en startadress ännu
+inte nått tröskeln för kompilering. Startadressen avgjorde alltså även hur
+senare hoppmål inom samma intervall kördes.
+
+Nu kan tolken lämna tillbaka kontrollen efter ett taget hopp och
+instruktionen i dess fördröjningsplats. Korta rester under 32 instruktioner
+slutförs i tolken vid en kall ingång. Räknaren för kompilerade instruktioner
+ökar bara med det antal som faktiskt körs i genererad kod. En direkt
+uppslagstabell på 65 536 platser rymmer adress, poäng och blockreferens.
+Vid kollision finns blocken kvar i den ordinarie cachen. Koden jämförs
+med de mappade minnesbytena före varje körning, även vid direktträff.
+
+En ny ingång i början av ett tidsintervall får 64 poäng. Vid återkommande
+start på samma adress ges också 64 poäng. Övriga besök ger en poäng.
+Tröskeln är 2 048. Det behåller uppvärmning på 32 anrop för stabila
+loopar och minskar kompilering av kortlivade rutiner. Den tillfälliga
+gränsen på 16 384 block i försöken återställdes till 8 192 i slutbygget.
+
+### Gradius V, 3 800 bildrutor utan fönster
+
+Ps2Adapter med samma styrsekvens, trådad GS och OpenCL på RTX 4090.
+De tre första varianterna var utvecklingsprov. Det första överlappade
+delvis med profileringen. Tabellen visar en körning per variant på en
+delad maskin. Tiden för det instrumenterade provet ingår inte.
+
+| Variant | Sekunder | Skapade block | Miljoner kompilerade EE-instruktioner |
+| --- | ---: | ---: | ---: |
+| Nytt försök efter varje taget hopp, samma vikt | 127,56 | 16 179 | 1 339 |
+| Direktuppslag och större vikt vid varje intervallstart | 110,76 | 12 577 | 1 302 |
+| Högre vikt vid stabila loopar | 98,75 | 3 287 | 1 186 |
+| Kontroll 1d9c4f37 | 102,99 | 8 192 | 308 |
+| Slutbygge med 8 192 platser | 96,85 | 3 287 | 1 186 |
+
+Kontroll och slutbygge kördes efter varandra utan instrumenteringen.
+Tiden minskade med 6,14 s eller 6,0 procent. Banstarten (2 001–2 500)
+tog 13,25 respektive 12,02 s, vilket ger 37,7 respektive 41,6 bilder/s.
+Det tunga avsnittet (3 401–3 700) tog 12,87 respektive 13,02 s, alltså
+23,3 respektive 23,0 bilder/s. Ingen mätbar förbättring där.
+
+Samtliga varianter matchade alla 38 sparade BGRA-bilder och ljudhasharna
+för 38 block om 100 bildrutor. Kontroll och slutbygge körde 1 316 grupper
+på GPU och 962 144 169 VU1-par utan träff på steggränsen. Antalet
+kompilerade EE-instruktioner steg från 308 215 924 till 1 185 609 554.
+Antalet räknar körda instruktioner inklusive upprepningar.
+
+Ett separat syntetiskt prov startade 100 000 intervall om 256 instruktioner
+i en fördröjningsplats på väg in i en uppvärmd treinstruktionsloop. Den
+tidigare versionen tolkade allt. Den nya körde 25 500 000 instruktioner
+kompilerat per varv och tolkade de 100 000 fördröjningsplatserna.
+Slutvärdena för båda ändrade register stämde. Detta är ett specialfall.
+
+69 av 69 tester passerade i fem lägen med standardval, krav på GPU,
+AVX och AVX2 avstängda, två processorer utan hårdvaruintrinsics samt
+dold OpenCL-drivrutin. Det nya testet jämför hela EE-tillståndet med
+enkelstegning vid hopp, delad fördröjningsplats, kodändring via alias,
+tömning av cachen och kolliderande adresser.
+PS2-lösningen byggde utan varningar eller fel. UI byggde med 504
+varningar och noll fel. Kärnans SHA-256 i UI matchade spelprovet.
+Android och öppet fönster ingick inte i denna mätning.

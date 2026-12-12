@@ -1,5 +1,6 @@
 using System.Reflection;
 using System.Reflection.Emit;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 using System.Runtime.Intrinsics;
 using EutherEmotion.Core.Memory;
@@ -19,8 +20,14 @@ public sealed unsafe class EeJit
     private readonly EeBus _bus;
     private sealed record Block(uint[] Code, CompiledBlockDelegate Execute);
     private readonly Dictionary<uint, Block> _cache = new();
-    private const int Warmup = 32;
-    private readonly (uint Pc, int Hits)[] _samples = new (uint, int)[16384];
+
+    // A stable loop can return to the same PC on consecutive slices.
+    // Other entries need more visits to amortize DynamicMethod compilation.
+    private const int MaxBlocks = 8192;
+    private const int LoopWeight = 64;
+    private const int Warmup = 32 * LoopWeight;
+    private uint _lastEntry;
+    private readonly (uint Pc, int Score, Block? Cached)[] _samples = new (uint, int, Block?)[65536];
     public int BlocksGenerated { get; private set; }
     public long CompiledInstructions { get; private set; }
 
@@ -53,21 +60,25 @@ public sealed unsafe class EeJit
         _bus = interpreter.Bus;
     }
 
-    public void InvalidateAll() => _cache.Clear();
+    public void InvalidateAll()
+    {
+        _cache.Clear();
+        _lastEntry = 0;
+        Array.Clear(_samples);
+    }
 
     internal void Reset()
     {
         InvalidateAll();
         CompiledInstructions = 0;
         BlocksGenerated = 0;
-        Array.Clear(_samples);
     }
 
     public int RunBlock(int maxInstructions)
     {
         ref EeState state = ref _interpreter.State;
         if (maxInstructions <= 0 || state.Halted != 0) return 0;
-        if (_interpreter.TraceHook != null || !System.Runtime.CompilerServices.RuntimeFeature.IsDynamicCodeSupported)
+        if (_interpreter.TraceHook != null || !RuntimeFeature.IsDynamicCodeSupported)
             return _interpreter.RunBlock(maxInstructions);
 
         if (maxInstructions >= 32 && _interpreter.TryRunIdleLoop(maxInstructions))
@@ -86,52 +97,91 @@ public sealed unsafe class EeJit
             prefix = _interpreter.RunBlock(limit);
         }
 
-        int total = prefix;
-        while (total < maxInstructions && state.Halted == 0 && state.BranchPending == 0 &&
-               _interpreter.TraceHook == null)
+        bool repeated = state.Pc == _lastEntry;
+        _lastEntry = state.Pc;
+        int total = prefix, compiled = 0;
+        while (total < maxInstructions && state.Halted == 0 && _interpreter.TraceHook == null)
         {
-            // Sample block entries, not individual instructions. A cold PC
-            // costs one counter lookup for the entire interpreter slice.
             uint pc = state.Pc;
-            ref var sample = ref _samples[(pc >> 2) & (uint)(_samples.Length - 1)];
-            if (sample.Pc != pc) sample = (pc, 0);
-            if (sample.Hits < Warmup && ++sample.Hits < Warmup) break;
+            ref var sample = ref _samples[((pc >> 2) ^ (pc >> 18)) & (uint)(_samples.Length - 1)];
+            if (sample.Pc != pc) sample = (pc, 0, null);
+            var block = sample.Cached;
+            if (block == null && state.BranchPending == 0)
+                sample.Score += total == 0 && (repeated || sample.Score == 0) ? LoopWeight : 1;
+            if (state.BranchPending != 0 || (block == null && sample.Score < Warmup))
+            {
+                // Very short tails cost more to dispatch than to interpret.
+                if (maxInstructions - total < 32) break;
+                total += InterpretToTransfer(maxInstructions - total);
+                continue;
+            }
+
+            // Revalidate the mapped bytes on every entry, including hits
+            // in the direct table. DMA and stores can modify code via aliases.
             if ((pc & 3) != 0) break;
             byte* page = _bus.Memory.ReadPages[pc >> EeMemory.PageShift];
             if (page == null) break;
             int offset = (int)pc & EeMemory.PageMask;
             var words = new ReadOnlySpan<uint>(page + offset, (EeMemory.PageSize - offset) / 4);
-
-            if (!_cache.TryGetValue(pc, out var block))
+            if (block == null)
             {
-                if (_cache.Count >= 8192) break;
-                int count = BlockLength(words);
-                if (count == 0)
+                block = LookupOrCompile(pc, words);
+                if (block == null)
                 {
-                    sample.Hits = 0;
+                    sample.Score = 0;
                     break;
                 }
-                var code = words[..count].ToArray();
-                block = new Block(code, CompileBlock(pc, code));
-                _cache.Add(pc, block);
-                BlocksGenerated++;
+                sample.Cached = block;
             }
-            else if (!words[..block.Code.Length].SequenceEqual(block.Code))
+            if (!words[..block.Code.Length].SequenceEqual(block.Code))
             {
-                // A DMA transfer, mapping change or code write can replace
-                // this block without a guest CACHE instruction.
                 _cache.Remove(pc);
-                sample.Hits = 0;
+                sample = default;
                 break;
             }
 
             int remaining = maxInstructions - total;
             if (remaining < block.Code.Length) break;
+            int ran;
             fixed (EeState* ptr = &state)
-                total += block.Execute(ptr, _bus, remaining, page);
+                ran = block.Execute(ptr, _bus, remaining, page);
+            total += ran;
+            compiled += ran;
         }
-        CompiledInstructions += total - prefix;
+        CompiledInstructions += compiled;
         return total + _interpreter.RunBlock(maxInstructions - total);
+    }
+
+    private Block? LookupOrCompile(uint pc, ReadOnlySpan<uint> words)
+    {
+        // The direct slot may have been reused by a different PC.
+        if (_cache.TryGetValue(pc, out var block)) return block;
+        if (_cache.Count >= MaxBlocks) return null;
+        int count = BlockLength(words);
+        if (count == 0) return null;
+
+        var code = words[..count].ToArray();
+        block = new Block(code, CompileBlock(pc, code));
+        _cache.Add(pc, block);
+        BlocksGenerated++;
+        return block;
+    }
+
+    // Stop after a taken branch's delay slot so a cold entry does not
+    // force the rest of the slice through the interpreter.
+    [MethodImpl(MethodImplOptions.AggressiveOptimization)]
+    private int InterpretToTransfer(int budget)
+    {
+        ref EeState state = ref _interpreter.State;
+        int ran = 0;
+        do
+        {
+            bool delay = state.BranchPending != 0;
+            _interpreter.Step();
+            ran++;
+            if (delay) break;
+        } while (ran < budget && state.Halted == 0);
+        return ran;
     }
 
     private static bool IsStore(uint instr) => (instr >> 26) is 0x1F or 0x28 or 0x29 or 0x2B or 0x3F;
