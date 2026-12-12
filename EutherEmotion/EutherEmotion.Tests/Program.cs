@@ -1563,6 +1563,59 @@ internal static unsafe class Program
         Assert(before.SequenceEqual(ram), "Preserve existing or invalid argument buffers");
     }
 
+    private static void TestDvdToc()
+    {
+        string path = Path.GetTempFileName();
+        try
+        {
+            const uint layer = 200000;
+            // A sparse ISO with padding is single-layer until it has a second descriptor.
+            using (var file = File.Create(path))
+            {
+                file.SetLength(2L * layer * 2048);
+                file.Position = 16 * 2048;
+                file.Write("\u0001CD001"u8);
+                file.Position = 16 * 2048 + 80;
+                Span<byte> size = stackalloc byte[4];
+                BinaryPrimitives.WriteUInt32LittleEndian(size, layer);
+                file.Write(size);
+            }
+
+            using var ps2 = new Ps2System();
+            var bus = ps2.IopBus;
+            using (var single = Core.Loader.Iso9660Disc.Open(path))
+            {
+                AssertEq(single.Layer1Start, 0u, "padding is not a second layer");
+                bus.Cdvd.Disc = single;
+                bus.Cdvd.Write8(4, 9);
+                var toc = new byte[2048];
+                Assert(bus.Cdvd.ReadNextSector(toc), "single DVD TOC");
+                AssertEq(toc[14], (byte)1, "single layer format");
+                AssertEq(BinaryPrimitives.ReadUInt32BigEndian(toc.AsSpan(20)), 0x30000 + 2 * layer - 1, "single layer end");
+            }
+            using (var file = File.OpenWrite(path))
+            {
+                file.Position = (long)layer * 2048;
+                file.Write("\u0001CD001"u8);
+            }
+            using var disc = Core.Loader.Iso9660Disc.Open(path);
+            bus.Cdvd.Disc = disc;
+            AssertEq(disc.Layer1Start, layer, "second descriptor");
+            bus.Write32(0x1f8010b0, 0x1000);
+            bus.Write32(0x1f8010b4, 512);
+            bus.Write32(0x1f8010b8, 1 << 24);
+            bus.Cdvd.Write8(4, 9);
+            Assert(!bus.Cdvd.HasPendingRead, "TOC DMA completed");
+            AssertEq(bus.Read8(0x100e), (byte)0x21, "dual layer PTP format");
+            AssertEq(BinaryPrimitives.ReverseEndianness(bus.Read32(0x1014)), 0x30000 + layer - 1, "layer zero end");
+            var buffer = new byte[2064];
+            Assert(disc.ReadSectorWithSize(layer, 2064, buffer), "first sector on layer one");
+            AssertEq(BinaryPrimitives.ReadUInt32BigEndian(buffer), 0x21030000u, "PTP address restart");
+            Assert(buffer.AsSpan(12, 6).SequenceEqual("\u0001CD001"u8), "logical payload unchanged");
+        }
+        finally { File.Delete(path); }
+    }
+
     private static void TestCdFraming()
     {
         string path = Path.GetTempFileName();
@@ -1803,6 +1856,7 @@ internal static unsafe class Program
     public static int Main()
     {
         Run("Fast boot CRT arguments", TestBootArguments);
+        Run("DVD TOC and second-layer DMA", TestDvdToc);
         Run("CD and DVD sector framing from ISO", TestCdFraming);
         Run("GS 16-bit FRAME, Z24 and RGB_ONLY", TestGsSurfaceFormats);
         Run("GS attribute selection with PRMODECONT", TestGsPrimMode);
@@ -2524,12 +2578,26 @@ internal static unsafe class Program
         AssertEq(Transfer(0x4F, 0xFF)[8], (byte)0x5A, "Native mode acknowledgement");
         AssertEq(Transfer(0x40, 0)[8], (byte)0x5A, "Pressure configuration acknowledgement");
         Transfer(0x43, 0);
+        sio2.SetPadExtraButtons(l2: true, r2: false, l3: false, r3: true);
+        sio2.SetPadSticks(short.MinValue, short.MaxValue, 16384, -16384);
         var poll = Transfer(0x42, 0, 21);
+        Assert(poll.AsSpan(5, 4).SequenceEqual(new byte[] { 192, 64, 0, 255 }), "DS2 RX RY LX LY");
         AssertEq(poll[1], (byte)0x79, "Native mode ID");
         AssertEq(poll[15], (byte)255, "Cross pressure");
         AssertEq(poll[16], (byte)0, "Square released");
+        AssertEq(poll[3], (byte)0xf3, "Start and R3");
+        AssertEq(poll[4], (byte)0xbe, "Cross and L2");
+        AssertEq(poll[19], (byte)255, "L2 pressure");
+        sio2.SetPadExtraButtons(false, true, true, false);
+        var swapped = Transfer(0x42, 0, 21);
+        AssertEq(swapped[3], (byte)0xf5, "Start and L3");
+        AssertEq(swapped[4], (byte)0xbd, "Cross and R2");
+        AssertEq(swapped[19], (byte)0, "L2 release");
+        AssertEq(swapped[20], (byte)255, "R2 pressure");
         sio2.Reset();
-        AssertEq(Transfer(0x42, 0)[1], (byte)0x73, "Reset clears native mode");
+        var reset = Transfer(0x42, 0);
+        AssertEq(reset[1], (byte)0x73, "Reset clears native mode");
+        Assert(!reset.AsSpan(5, 4).ContainsAnyExcept((byte)128), "Reset centres sticks");
     }
 
     private static void TestJitShortCode()

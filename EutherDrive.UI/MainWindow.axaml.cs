@@ -8843,7 +8843,7 @@ public partial class MainWindow : Window
 
     private void ApplyInputToCore(IEmulatorCore core)
     {
-        UpdateGamepadState();
+        UpdateGamepadState(mapStickToDpad: core is not Ps2Adapter);
 
         bool isSnes = core is SnesAdapter;
         bool isPce = core is PceCdAdapter;
@@ -8896,6 +8896,7 @@ public partial class MainWindow : Window
         down  = mappingSet.KeyboardMappings.TryGetValue("Down", out Key downKey) && IsKeyDownMapped(downKey);
         left  = mappingSet.KeyboardMappings.TryGetValue("Left", out Key leftKey) && IsKeyDownMapped(leftKey);
         right = mappingSet.KeyboardMappings.TryGetValue("Right", out Key rightKey) && IsKeyDownMapped(rightKey);
+        var keyboardDirections = (up, down, left, right);
         a     = mappingSet.KeyboardMappings.TryGetValue("A", out Key aKey) && IsKeyDownMapped(aKey);
         b     = mappingSet.KeyboardMappings.TryGetValue("B", out Key bKey) && IsKeyDownMapped(bKey);
         c     = mappingSet.KeyboardMappings.TryGetValue("C", out Key cKey) && IsKeyDownMapped(cKey);
@@ -9118,6 +9119,18 @@ public partial class MainWindow : Window
 
         MdTracerAdapter.SetPad2Mirror(_pad2MirrorEnabled);
         core.SetInputState(up, down, left, right, a, b, c, start, x, y, z, mode, padType);
+        if (core is Ps2Adapter ps2)
+        {
+            ApplyPs2Sticks(ps2, keyboardDirections.up, keyboardDirections.down,
+                keyboardDirections.left, keyboardDirections.right);
+            // Reuse the configurable PlayStation triggers without remapping existing PS2 buttons.
+            var psx = _inputMappings.Psx;
+            bool Trigger(string name) =>
+                (psx.KeyboardMappings.TryGetValue(name, out var key) && IsKeyDownMapped(key)) ||
+                (psx.GamepadMappings.TryGetValue(name, out var button) && IsGamepadButtonPressed(button));
+            ps2.System.IopBus.Sio2.SetPadExtraButtons(Trigger("L2"), Trigger("R2"),
+                IsGamepadButtonPressed(GamepadButton.LeftThumb), IsGamepadButtonPressed(GamepadButton.RightThumb));
+        }
         if (core is MdTracerAdapter adapter)
             adapter.SetPad2InputState(up2, down2, left2, right2, a2, b2, c2, start2, x2, y2, z2, mode2, padType);
         else if (core is BoogwingAdapter boogwingAdapter)
@@ -9163,7 +9176,33 @@ public partial class MainWindow : Window
         }
     }
 
-    private void UpdateGamepadState()
+    private unsafe void ApplyPs2Sticks(Ps2Adapter ps2, bool up, bool down, bool left, bool right)
+    {
+        short lx = 0, ly = 0, rx = 0, ry = 0;
+        lock (_gamepadStateLock)
+        {
+            if (_sdlInputInitialized && _sdl != null && _activeGamepad1 != IntPtr.Zero)
+            {
+                var pad = (Silk.NET.SDL.GameController*)_activeGamepad1;
+                short Axis(GameControllerAxis axis)
+                {
+                    short value = _sdl.GameControllerGetAxis(pad, axis);
+                    return value is > -4096 and < 4096 ? (short)0 : value;
+                }
+                lx = Axis(GameControllerAxis.Leftx);
+                ly = Axis(GameControllerAxis.Lefty);
+                rx = Axis(GameControllerAxis.Rightx);
+                ry = Axis(GameControllerAxis.Righty);
+            }
+        }
+
+        // Keyboard directions also drive the left stick. Keep the physical D-pad independent.
+        if (left != right) lx = left ? short.MinValue : short.MaxValue;
+        if (up != down) ly = up ? short.MinValue : short.MaxValue;
+        ps2.System.IopBus.Sio2.SetPadSticks(lx, ly, rx, ry);
+    }
+
+    private void UpdateGamepadState(bool mapStickToDpad = true)
     {
         if (!_sdlInputInitialized || _sdl == null)
             return;
@@ -9177,7 +9216,7 @@ public partial class MainWindow : Window
         _sdl.PumpEvents();
 
         if (_activeGamepad1 != IntPtr.Zero)
-            UpdateGamepadStateFor(_activeGamepad1, _gamepad1ButtonsDown, _gamepad1ButtonsDownPrev, ref _lastGamepad1ButtonPressed);
+            UpdateGamepadStateFor(_activeGamepad1, _gamepad1ButtonsDown, _gamepad1ButtonsDownPrev, ref _lastGamepad1ButtonPressed, mapStickToDpad);
         if (_activeGamepad2 != IntPtr.Zero)
             UpdateGamepadStateFor(_activeGamepad2, _gamepad2ButtonsDown, _gamepad2ButtonsDownPrev, ref _lastGamepad2ButtonPressed);
         }
@@ -9187,7 +9226,8 @@ public partial class MainWindow : Window
         IntPtr controllerPtr,
         HashSet<GamepadButton> down,
         HashSet<GamepadButton> prev,
-        ref int lastPressed)
+        ref int lastPressed,
+        bool mapStickToDpad = true)
     {
         prev.Clear();
         prev.UnionWith(down);
@@ -9199,7 +9239,8 @@ public partial class MainWindow : Window
                 down.Add(button);
         }
 
-        AddLeftStickDirectionalButtons(controllerPtr, down);
+        if (mapStickToDpad)
+            AddLeftStickDirectionalButtons(controllerPtr, down);
 
         if (TracePadRaw && !down.SetEquals(prev))
         {

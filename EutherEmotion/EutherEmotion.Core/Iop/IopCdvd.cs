@@ -40,6 +40,7 @@ public sealed class IopCdvd
         _sParams.Clear();
         _sResult.Clear();
         _nParams.Clear();
+        _readSectorsLeft = 0;
         _nCmd = 0;
         _nStatus = 0x4E;
         _iStat = 0;
@@ -98,7 +99,13 @@ public sealed class IopCdvd
 
     private void ExecuteNCommand(byte cmd)
     {
-        if ((cmd == 0x06 || cmd == 0x08) && _nParams.Count >= 8) // ReadCD / ReadDVD
+        if (cmd == 0x09 && Disc?.Info.IsDvd == true)
+        {
+            _readSectorSize = 2048;
+            _readSectorsLeft = 1;
+            Log?.Invoke($"[CDVD N-CMD] DVD TOC layer1={Disc.Layer1Start}");
+        }
+        else if ((cmd == 0x06 || cmd == 0x08) && _nParams.Count >= 8) // ReadCD / ReadDVD
         {
             byte[] p = _nParams.ToArray();
             _readLsn = (uint)(p[0] | (p[1] << 8) | (p[2] << 16) | (p[3] << 24));
@@ -130,6 +137,13 @@ public sealed class IopCdvd
     {
         if (Disc == null || _readSectorsLeft == 0)
             return false;
+
+        if (_nCmd == 0x09)
+        {
+            Disc.WriteDvdToc(dest);
+            _readSectorsLeft = 0;
+            return true;
+        }
 
         bool ok = Disc.ReadSectorWithSize(_readLsn, _readSectorSize, dest);
         _readLsn++;

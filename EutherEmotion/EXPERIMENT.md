@@ -1964,3 +1964,40 @@ med grafikfel. Spelbarhet är fortfarande oprövad.
 
 88 tester passerade med obligatorisk GPU. Gradius V matchade tidigare
 bildbuffertar byte för byte vid 300, 400 och 500.
+
+## 2026-12-12 – God of War II efter tronsalen, DVD9 och styrning
+
+Med f01cb1ce och full grafik tonade tronsalen till svart vid bildruta
+3640. Sex läsningar på sammanlagt 88 sektorer från LSN 86213 följdes
+av oförändrad läsräknare vid 4017. GS fortsatte rita svarta bilder.
+Även en separat körning med upprepade tryck på kryss stannade där.
+
+Spelet skickade GetTOC (N-kommando 09) vid bildruta 15. Tidigare gav
+kommandot ett avbrott utan DVD-information. Den lokala ISO-avbilden har
+en andra volymbeskrivning vid sektor 2083888. Nu kontrolleras signaturen
+där den första volymen slutar. DVD-informationen överförs via DMA och
+anger parallella spår (PTP). Lager 1 har egen fysisk sektoradress medan
+ISO-läsningen fortfarande använder den logiska sektorn.
+Referens för [DVD-format och lagergräns i ISO](https://github.com/PCSX2/pcsx2/blob/master/pcsx2/CDVD/CDVDisoReader.cpp).
+
+DualShock 2 skickar nu båda spakarnas positioner. Den fysiska handkontrollens
+styrkors är separat. Tangentbordets mappade riktningar driver även vänster
+spak. L2 och R2 hämtas från PlayStation-mappningen och spakklick ger L3
+och R3. Befintliga PS2-knappar behåller sina mappningar.
+
+89 tester passerade med obligatorisk GPU och med CPU utan hårdvaruintrinsics.
+Testerna täcker bland annat TOC via DMA, volymgränsen, spakordning,
+mittläge, spakklick och avtryckarnas tryckvärden. Ingen fysisk handkontroll
+testades.
+
+Med TOC flyttades läsningen av 88 sektorer till LSN 116003. Spelet
+fortsatte sedan till 129918 och vidare. Med full grafik syntes färg igen
+vid 3680. Bildruta 4080 visade livmätaren och instruktioner för lätta och
+tunga attacker. Scenen var mycket mörk med trasig geometri. Tid från
+3600 till 4080 var 107 sekunder med parallella prov på värddatorn.
+
+Två diagnostiska körningar med begränsad rastrering hade samma antal
+primitiver och VU1 XGKICK till och med 3840. Ett prov hade neutral
+spak och det andra högerutslag från 3840. Vid 3860 var antalet
+primitiver 19186328 respektive 19186580. Styrningen påverkar körningen,
+men korrekt rörelse och träffar har ännu inte bekräftats visuellt.

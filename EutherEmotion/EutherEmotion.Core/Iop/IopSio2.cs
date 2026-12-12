@@ -55,6 +55,16 @@ public sealed class IopSio2
         _pressureMode = false;
     }
 
+    // Signed host axes, positive right/down. Preserve the exact DS2 centre and endpoints.
+    public void SetPadSticks(short leftX, short leftY, short rightX, short rightY)
+    {
+        static byte ConvertAxis(short value) => (byte)((value - short.MinValue) >> 8);
+        _lx = ConvertAxis(leftX);
+        _ly = ConvertAxis(leftY);
+        _rx = ConvertAxis(rightX);
+        _ry = ConvertAxis(rightY);
+    }
+
     /// <summary>
     /// Updates DualShock 2 Port 0 digital buttons (active-high bools, converted to PS2 active-low bitmask).
     /// Bit layout: 0=Select, 1=L3, 2=R3, 3=Start, 4=Up, 5=Right, 6=Down, 7=Left,
@@ -82,6 +92,15 @@ public sealed class IopSio2
         if (cross) mask &= ~(1u << 14);
         if (square) mask &= ~(1u << 15);
         _buttons = (ushort)mask;
+    }
+
+    // Apply buttons absent from the shared emulator input interface after SetPadButtons.
+    public void SetPadExtraButtons(bool l2, bool r2, bool l3, bool r3)
+    {
+        const int extras = (1 << 8) | (1 << 9) | (1 << 1) | (1 << 2);
+        int pressed = (l2 ? 1 << 8 : 0) | (r2 ? 1 << 9 : 0)
+                    | (l3 ? 1 << 1 : 0) | (r3 ? 1 << 2 : 0);
+        _buttons = (ushort)((_buttons | extras) & ~pressed);
     }
 
     public uint Read32(uint paddr)

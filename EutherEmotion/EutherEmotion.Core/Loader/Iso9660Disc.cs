@@ -38,6 +38,8 @@ public sealed class Iso9660Disc : IDisposable
         Info = info;
     }
 
+    public uint Layer1Start { get; private init; }
+
     public static Iso9660Disc Open(string path)
     {
         var fs = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read);
@@ -106,7 +108,16 @@ public sealed class Iso9660Disc : IDisposable
             }
 
             var finalInfo = new Ps2DiscInfo(path, bootElf, volumeId, vmode, totalSectors, sectorSize, isDvd);
-            return new Iso9660Disc(fs, sectorSize, dataOffset, rootLba, rootSize, finalInfo);
+            // The second volume descriptor is at the layer boundary in a PS2 DVD9 ISO.
+            uint layer1 = 0;
+            uint volumeSize = BinaryPrimitives.ReadUInt32LittleEndian(pvd.AsSpan(80));
+            if (isDvd && sectorSize == 2048 && volumeSize > 16 && volumeSize < totalSectors &&
+                TryReadPvd(fs, sectorSize, dataOffset, pvd, volumeSize))
+                layer1 = volumeSize;
+            return new Iso9660Disc(fs, sectorSize, dataOffset, rootLba, rootSize, finalInfo)
+            {
+                Layer1Start = layer1
+            };
         }
         catch
         {
@@ -115,15 +126,27 @@ public sealed class Iso9660Disc : IDisposable
         }
     }
 
-    private static bool TryReadPvd(FileStream fs, int sectorSize, int dataOffset, byte[] pvd)
+    private static bool TryReadPvd(FileStream fs, int sectorSize, int dataOffset, byte[] pvd, uint lsn = 16)
     {
-        long offset = 16L * sectorSize + dataOffset;
+        long offset = (long)lsn * sectorSize + dataOffset;
         if (offset + 2048 > fs.Length) return false;
         fs.Seek(offset, SeekOrigin.Begin);
         int read = fs.Read(pvd, 0, 2048);
         return read == 2048 && pvd[0] == 1 &&
                pvd[1] == (byte)'C' && pvd[2] == (byte)'D' &&
                pvd[3] == (byte)'0' && pvd[4] == (byte)'0' && pvd[5] == (byte)'1';
+    }
+
+    internal void WriteDvdToc(Span<byte> dest)
+    {
+        dest[..2048].Clear();
+        bool dual = Layer1Start != 0;
+        // DVD physical format information. Use parallel track path for two volumes.
+        BinaryPrimitives.WriteUInt32BigEndian(dest, dual ? 0x2402f200u : 0x0402f200u);
+        BinaryPrimitives.WriteUInt16BigEndian(dest[4..], dual ? (ushort)0x4195 : (ushort)0x8672);
+        BinaryPrimitives.WriteUInt32BigEndian(dest[12..], dual ? 0x01022110u : 0x01020100u);
+        BinaryPrimitives.WriteUInt32BigEndian(dest[16..], 0x30000);
+        BinaryPrimitives.WriteUInt32BigEndian(dest[20..], 0x30000 + (dual ? Layer1Start : Info.TotalSectors) - 1);
     }
 
     public bool ReadSector(uint lsn, Span<byte> destination2048) =>
@@ -139,7 +162,10 @@ public sealed class Iso9660Disc : IDisposable
         {
             var sector = dest[..2064];
             sector.Clear();
-            BinaryPrimitives.WriteUInt32BigEndian(sector, 0x20030000u + lsn);
+            uint address = Layer1Start != 0 && lsn >= Layer1Start
+                ? 0x21030000u + (lsn - Layer1Start)
+                : 0x20030000u + lsn;
+            BinaryPrimitives.WriteUInt32BigEndian(sector, address);
             return ReadSector(lsn, sector.Slice(12, 2048));
         }
 
