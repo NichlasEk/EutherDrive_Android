@@ -757,6 +757,49 @@ public sealed unsafe class EeInterpreter
         Bus.Memory.ApplyTlbEntry(pageMask, entryHi, entryLo0, entryLo1);
     }
 
+    // The JIT passes a constant instruction so the host can fold the
+    // register indices and operation while sharing the interpreter's FP rules.
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    internal static bool ExecuteSingle(ref EeState state, uint instr)
+    {
+        int ft = (int)(instr >> 16) & 31;
+        int fs = (int)(instr >> 11) & 31;
+        int fd = (int)(instr >> 6) & 31;
+        uint funct = instr & 63;
+        float s = state.Fpr[fs];
+        float t = state.Fpr[ft];
+        switch (funct)
+        {
+            case 0x00: state.Fpr[fd] = s + t; break;                                     // ADD.S
+            case 0x01: state.Fpr[fd] = s - t; break;                                     // SUB.S
+            case 0x02: state.Fpr[fd] = s * t; break;                                     // MUL.S
+            case 0x03: state.Fpr[fd] = s / t; break;                                     // DIV.S
+            case 0x04: state.Fpr[fd] = MathF.Sqrt(MathF.Abs(t)); break;                  // SQRT.S
+            case 0x05: state.Fpr[fd] = MathF.Abs(s); break;                              // ABS.S
+            case 0x06: state.Fpr[fd] = s; break;                                         // MOV.S
+            case 0x07: state.Fpr[fd] = -s; break;                                        // NEG.S
+            case 0x16: state.Fpr[fd] = s / MathF.Sqrt(MathF.Abs(t)); break;              // RSQRT.S
+            case 0x18: state.FpuAcc = s + t; break;                                      // ADDA.S
+            case 0x19: state.FpuAcc = s - t; break;                                      // SUBA.S
+            case 0x1A: state.FpuAcc = s * t; break;                                      // MULA.S
+            case 0x1C: state.Fpr[fd] = state.FpuAcc + s * t; break;                      // MADD.S
+            case 0x1D: state.Fpr[fd] = state.FpuAcc - s * t; break;                      // MSUB.S
+            case 0x1E: state.FpuAcc += s * t; break;                                     // MADDA.S
+            case 0x1F: state.FpuAcc -= s * t; break;                                     // MSUBA.S
+            case 0x24: // CVT.W.S
+                state.WriteFprU32(fd, (uint)(int)s);
+                break;
+            case 0x28: state.Fpr[fd] = s >= t ? s : t; break;                            // MAX.S
+            case 0x29: state.Fpr[fd] = s <= t ? s : t; break;                            // MIN.S
+            case 0x30: state.SetFpuCondition(false); break;                              // C.F.S
+            case 0x32: state.SetFpuCondition(s == t); break;                             // C.EQ.S
+            case 0x34: state.SetFpuCondition(s < t); break;                              // C.LT.S
+            case 0x36: state.SetFpuCondition(s <= t); break;                             // C.LE.S
+            default: return false;
+        }
+        return true;
+    }
+
     private void ExecuteCop1(uint pc, uint instr, int rs, int ft)
     {
         int fs = (int)((instr >> 11) & 0x1F);
@@ -790,43 +833,10 @@ public sealed unsafe class EeInterpreter
                 }
                 break;
             }
-            case 0x10: // FMT.S (single precision)
-            {
-                float s = State.Fpr[fs];
-                float t = State.Fpr[ft];
-                switch (funct)
-                {
-                    case 0x00: State.Fpr[fd] = s + t; break;                                     // ADD.S
-                    case 0x01: State.Fpr[fd] = s - t; break;                                     // SUB.S
-                    case 0x02: State.Fpr[fd] = s * t; break;                                     // MUL.S
-                    case 0x03: State.Fpr[fd] = s / t; break;                                     // DIV.S
-                    case 0x04: State.Fpr[fd] = MathF.Sqrt(MathF.Abs(t)); break;                  // SQRT.S
-                    case 0x05: State.Fpr[fd] = MathF.Abs(s); break;                              // ABS.S
-                    case 0x06: State.Fpr[fd] = s; break;                                         // MOV.S
-                    case 0x07: State.Fpr[fd] = -s; break;                                        // NEG.S
-                    case 0x16: State.Fpr[fd] = s / MathF.Sqrt(MathF.Abs(t)); break;              // RSQRT.S
-                    case 0x18: State.FpuAcc = s + t; break;                                      // ADDA.S
-                    case 0x19: State.FpuAcc = s - t; break;                                      // SUBA.S
-                    case 0x1A: State.FpuAcc = s * t; break;                                      // MULA.S
-                    case 0x1C: State.Fpr[fd] = State.FpuAcc + s * t; break;                      // MADD.S
-                    case 0x1D: State.Fpr[fd] = State.FpuAcc - s * t; break;                      // MSUB.S
-                    case 0x1E: State.FpuAcc += s * t; break;                                     // MADDA.S
-                    case 0x1F: State.FpuAcc -= s * t; break;                                     // MSUBA.S
-                    case 0x24: // CVT.W.S
-                        State.WriteFprU32(fd, (uint)(int)s);
-                        break;
-                    case 0x28: State.Fpr[fd] = s >= t ? s : t; break;                            // MAX.S
-                    case 0x29: State.Fpr[fd] = s <= t ? s : t; break;                            // MIN.S
-                    case 0x30: State.SetFpuCondition(false); break;                              // C.F.S
-                    case 0x32: State.SetFpuCondition(s == t); break;                             // C.EQ.S
-                    case 0x34: State.SetFpuCondition(s < t); break;                              // C.LT.S
-                    case 0x36: State.SetFpuCondition(s <= t); break;                             // C.LE.S
-                    default:
-                        UnimplementedHook?.Invoke(pc, instr, $"COP1.S 0x{funct:X2}");
-                        break;
-                }
+            case 0x10: // FMT.S
+                if (!ExecuteSingle(ref State, instr))
+                    UnimplementedHook?.Invoke(pc, instr, $"COP1.S 0x{funct:X2}");
                 break;
-            }
             case 0x14: // FMT.W
                 if (funct == 0x20) // CVT.S.W
                     State.Fpr[fd] = (int)State.ReadFprU32(fs);

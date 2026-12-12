@@ -1540,6 +1540,8 @@ internal static unsafe class Program
         Run("EE JIT returns to hot code after interpreted jumps", TestJitReentry);
         Run("EE JIT partial slices, trace and code changes", TestJitSlices);
         Run("EE JIT store loop and code alias", TestJitStoreLoop);
+        Run("EE JIT COP1 arithmetic, transfers and delay slots", TestJitCop1);
+        Run("EE and IOP timer clock changes and interrupts", TestTimerClocks);
         Run("EE JIT quadword loop and delay slot", TestJitQuadwordLoop);
         Run("EE JIT quadword transfers, MMIO and code alias", TestJitQuadwords);
         Run("EE JIT store and page boundary", TestJitStoreBoundary);
@@ -2283,6 +2285,134 @@ internal static unsafe class Program
         AssertEq(state.ReadGprS32(8), 78, "Both iterations see the modified ADDIU");
         AssertEq(state.Pc, entry, "Branch after changed code");
         AssertEq(state.InstructionsExecuted, 264ul, "No double counting on store exit");
+    }
+
+    private static void TestJitCop1()
+    {
+        using var ps2 = new Ps2System();
+        const uint entry = 0x100000, data = 0x200000;
+        static uint Cop(int fmt, int ft, int fs, int fd, int fn) =>
+            0x44000000u | (uint)(fmt << 21 | ft << 16 | fs << 11 | fd << 6 | fn);
+        int[] functions = [0, 1, 2, 3, 4, 5, 6, 7, 0x16, 0x18, 0x19, 0x1A, 0x1C,
+            0x1D, 0x1E, 0x1F, 0x24, 0x28, 0x29, 0x30, 0x32, 0x34, 0x36];
+        foreach (int fn in functions)
+        {
+            uint pc = entry + (uint)fn * 64;
+            uint[] code =
+            [
+                EncodeI(0x31, 8, 0, -4), // LWC1 f0 is writable
+                Cop(4, 9, 1, 0, 0),     // MTC1
+                Cop(16, 1, 0, 2, fn),
+                Cop(0, 10, 0, 0, 0),    // MFC1
+                Cop(20, 0, 1, 3, 32),   // CVT.S.W
+                EncodeI(0x39, 8, 2, 0),
+                EncodeI(4, 0, 0, -7),
+                EncodeI(0x39, 8, 0, 4)  // SWC1 in delay slot
+            ];
+            for (int i = 0; i < code.Length; i++) ps2.Bus.Write32(pc + (uint)i * 4, code[i]);
+            ps2.Ee.Reset(pc);
+            ref var state = ref ps2.Ee.State;
+            state.WriteGprU64(8, data + 4);
+            state.WriteGprU64(9, BitConverter.SingleToUInt32Bits(2.25f));
+            state.WriteGpr128(10, Vector128.Create(0x12345678u));
+            state.FpuAcc = 3.5f;
+            ps2.Bus.Write32(data, BitConverter.SingleToUInt32Bits(-1.5f));
+            for (int i = 0; i < 32; i++) ps2.Jit.RunBlock(code.Length);
+            foreach (uint bits in new uint[] { 0x80000000, 0xC0500000, 0x3FC00000 })
+            {
+                var reference = new EeInterpreter(ps2.Bus) { State = state };
+                ps2.Bus.Write32(data, bits);
+                ps2.Bus.Write32(data + 4, 0xDEADBEEFu);
+                ps2.Bus.Write32(data + 8, 0xDEADBEEFu);
+                long before = ps2.Jit.CompiledInstructions;
+                ps2.Jit.RunBlock(code.Length);
+                AssertEq(ps2.Jit.CompiledInstructions - before, (long)code.Length, $"Compiled COP1 {fn:X}");
+                uint result = ps2.Bus.Read32(data + 4);
+                AssertEq(ps2.Bus.Read32(data + 8), bits, "SWC1 f0 raw bits");
+                AssertEq(state.ReadGprU64(10), unchecked((ulong)(int)bits), "MFC1 sign extension");
+                for (int i = 0; i < code.Length; i++) reference.Step();
+                AssertEq(result, ps2.Bus.Read32(data + 4), "COP1 result");
+                EeState actual = state, expected = reference.State;
+                Assert(new ReadOnlySpan<byte>(&actual, sizeof(EeState)).SequenceEqual(
+                    new ReadOnlySpan<byte>(&expected, sizeof(EeState))), $"COP1 state {fn:X}");
+            }
+        }
+
+        // Replacing a later instruction through a virtual alias must end
+        // the compiled block even when the value comes from an FPR.
+        const uint patch = 0x110000;
+        ps2.Bus.Write32(patch, EncodeI(0x31, 8, 0, 0));
+        ps2.Bus.Write32(patch + 4, EncodeI(0x39, 9, 0, 0));
+        ps2.Bus.Write32(patch + 8, EncodeI(9, 0, 12, 1));
+        ps2.Bus.Write32(patch + 12, 0);
+        ps2.Bus.Write32(patch + 16, 0xC);
+        ps2.Bus.Write32(data, EncodeI(9, 0, 12, 73));
+        void Run(uint source, uint destination)
+        {
+            ps2.Ee.Reset(patch);
+            ps2.Ee.State.WriteGprU64(8, source);
+            ps2.Ee.State.WriteGprU64(9, destination);
+            AssertEq(ps2.Jit.RunBlock(4), 4, "COP1 store budget");
+        }
+        for (int i = 0; i < 32; i++) Run(data, data + 4);
+        int accesses = 0;
+        ps2.Bus.LogMmio = _ => accesses++;
+        long compiled = ps2.Jit.CompiledInstructions;
+        Run(0x1000E900, 0x1000E800);
+        AssertEq(accesses, 2, "LWC1 and SWC1 on MMIO");
+        Run(data, patch + 0x80000008);
+        AssertEq(ps2.Jit.CompiledInstructions - compiled, 4L, "Exit after MMIO and aliased SWC1");
+        AssertEq(ps2.Ee.State.ReadGprS32(12), 73, "Re-fetch after SWC1");
+    }
+
+    private static void TestTimerClocks()
+    {
+        var intc = new Core.Hardware.EeIntc();
+        var ee = new Core.Hardware.EeTimers(intc);
+        int[] dividers = [2, 32, 512, 18752];
+        for (int i = 0; i < dividers.Length; i++)
+        {
+            uint addr = (uint)i << 11;
+            ee.Write32(addr + 32, 3);
+            ee.Write32(addr + 16, 0x1C0u | (uint)i);
+            ee.Step(3 * dividers[i] - 1);
+            AssertEq(ee.Read32(addr), 2u, "EE partial tick");
+            AssertEq(intc.Stat, 0u, "No early EE interrupt");
+            ee.Step(1);
+            AssertEq(ee.Read32(addr), 0u, "EE return on compare");
+            AssertEq(intc.Stat, 1u << (9 + i), "EE timer interrupt");
+            ee.Reset();
+            intc.Reset();
+        }
+        ee.Write32(16, 0x82);
+        ee.Step(511);
+        ee.Write32(16, 0x80);
+        ee.Step(1);
+        AssertEq(ee.Read32(0), 256u, "EE keeps remainder on clock change");
+
+        int irq = -1;
+        var iop = new Core.Iop.IopTimers(bit => irq = bit);
+        foreach (var (addr, mode, divider, bit) in new (uint, uint, int, int)[]
+        {
+            (0x1F801100, 256, 2350, 4), (0x1F801120, 512, 8, 6),
+            (0x1F801490, 8192, 8, 15), (0x1F801490, 16384, 16, 15),
+            (0x1F8014A0, 24576, 256, 16), (0x1F8014A0, 0, 1, 16)
+        })
+        {
+            iop.Reset();
+            irq = -1;
+            iop.Write32(addr + 4, mode | 0x18);
+            iop.Write32(addr + 8, 3);
+            iop.Step(3 * divider - 1);
+            AssertEq(iop.Read32(addr), 2u, "IOP partial tick");
+            AssertEq(irq, -1, "No early IOP interrupt");
+            iop.Step(1);
+            AssertEq(irq, bit, "IOP timer interrupt");
+            AssertEq(iop.Read32(addr), 0u, "IOP return on target");
+        }
+        iop.Reset();
+        iop.Step(1);
+        AssertEq(iop.Read32(0x1F801100), 1u, "IOP default clock after reset");
     }
 
     private static void TestJitQuadwordLoop()

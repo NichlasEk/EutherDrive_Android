@@ -41,18 +41,16 @@ public sealed class EeTimers
             ref var ch = ref _channels[i];
             if (!ch.Enabled) continue;
 
-            int divider = ch.ClockSelect switch
-            {
-                0 => 2,      // BUSCLK (EE / 2)
-                1 => 32,     // BUSCLK / 16 (EE / 32)
-                2 => 512,    // BUSCLK / 256 (EE / 512)
-                _ => 18752   // HBLNK (~15.7 kHz)
-            };
-
-            ch.SubCycles += eeCycles;
-            long ticks = divider == 2 ? ch.SubCycles / 2 : ch.SubCycles / divider;
-            if (ticks <= 0) continue;
-            ch.SubCycles -= ticks * divider;
+            // BUSCLK, BUSCLK/16 and BUSCLK/256 divide EE cycles by
+            // 2, 32 and 512. Preserve the remainder across mode changes.
+            long cycles = ch.SubCycles + eeCycles;
+            ch.SubCycles = cycles;
+            if (cycles <= 0) continue;
+            int clock = ch.ClockSelect;
+            int shift = 1 + 4 * clock;
+            long ticks = clock == 3 ? cycles / 18752 : cycles >> shift;
+            if (ticks == 0) continue;
+            ch.SubCycles = clock == 3 ? cycles % 18752 : cycles - (ticks << shift);
 
             uint prev = ch.Count;
             uint next = prev + (uint)ticks;

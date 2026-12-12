@@ -1607,3 +1607,75 @@ fristående spelprovet hade annan filhash än lösningsbygget med
 `N64LiveGpu=true`. SHA-256 över samtliga 812 metodkroppar i IL
 matchade. Även UI-kärnan körde grafikspåret med identisk VRAM-hash
 och identiskt slutminne. Android och öppet fönster ingick inte.
+
+## 2026-12-12 – EE-flyttal och klockdelning för EE och IOP
+
+Med `143816f6` och perf på huvudtråden gick 54 203 stickprov att
+koppla till .NET-kod i en körning av Gradius V. Av dessa låg 12 666
+i EeJit.RunBlock, 6 172 i EeInterpreter.ExecuteInstruction, 3 801
+i EeTimers.Step och 1 645 i IopTimers.Step. Inlinad kod kan räknas
+till anroparen.
+
+EE-JIT kan nu fortsätta genom COP1-beräkningar med enkel precision,
+jämförelser, konverteringar, MFC1, MTC1, LWC1 och SWC1. Tolken och
+kompilatorn använder samma funktion för FMT.S. COP1-förgreningar och
+okända funktioner går till tolken. FPR 0 kan skrivas och överföringar
+bevarar flyttalets råa bitar. SWC1 följer samma kontroll för ändrad kod
+som andra skrivningar, även via virtuella alias och i fördröjningsplatsen.
+
+EE-timrarna delar antalet cykler med bitförskjutningar för BUSCLK och
+dess två långsammare lägen. IOP avkodar klockvalet vid skrivning av
+lägesregistret. HBlank behåller de tidigare delarna 18 752 och 2 350.
+Testerna kontrollerar bland annat restcykler vid klockbyte, tidpunkten
+för avbrott och återställning vid jämförelse.
+
+### Isolerade prov på logisk CPU 10
+
+Release, Linux x64, `DOTNET_TieredCompilation=0`. Varje variant kördes
+i två processer i ordningen A, B, B, A. Medianen beräknades för de
+sista tre av fyra mätningar per process. A är `143816f6`.
+
+I timerprovet stegades alla fyra EE-kanaler i olika klocklägen och
+sex IOP-kanaler med blandade klockval sex miljoner gånger per mätning
+med 256 EE-cykler och 32 IOP-cykler per steg. Medianen gick från
+784,1 till 286,9 ms. De avlästa räknarna matchade vid varje mätning.
+
+En åttainstruktionsloop med LWC1, MTC1, MULA.S, MADD.S, SUB.S,
+SWC1, BEQ och MFC1 i fördröjningsplatsen körde 100 000 intervall
+om 256 instruktioner per mätning. Medianen gick från 477,0 till
+22,5 ms i slutbygget. Register och minne gav samma bitmönster.
+Kontrollen tolkade hela loopen. Denna skillnad gäller en gynnsam
+syntetisk loop och kan inte överföras till spelets bildfrekvens.
+
+### Gradius V, 3 800 bildrutor utan fönster
+
+Ps2Adapter med samma inmatning som tidigare, trådad GS och OpenCL.
+Profileringen är separat från tiderna nedan. Mellanbygget använde
+båda optimeringarna. Slutbygget delar dessutom kod för återföring
+av lästa värden från RAM och MMIO och för val av källregister vid
+skrivning. En körning per variant i tabellordning.
+
+| Version | Totalt | 2 001–2 500 | 3 401–3 700 |
+| --- | ---: | ---: | ---: |
+| Enbart COP1 | 81,22 s | 46,3 bilder/s | 30,3 bilder/s |
+| Mellanbygge | 75,99 s | 49,3 bilder/s | 31,9 bilder/s |
+| Kontroll | 80,82 s | 45,3 bilder/s | 31,1 bilder/s |
+| Slutbygge | 75,57 s | 50,3 bilder/s | 32,0 bilder/s |
+
+Slutbygget tog 6,5 procent kortare tid än kontrollen. Vinsten var
+störst tidigt på banan. Skillnaden i det tyngre avsnittet var 0,28 s
+på 300 bilder. Bakgrundsbelastningen varierade, så en bestämd FPS-vinst
+i det avsnittet är osäker. COP1 ensamt gav ingen tydlig tidsvinst i
+spelet. Antalet kompilerade EE-instruktioner steg från 1 185 609 554
+till 1 260 833 086 och antalet skapade EE-block från 3 287 till 3 498.
+
+Samtliga fyra körningar matchade alla 38 sparade BGRA-bilder och
+ljudhasharna för 38 block om 100 bildrutor från föregående slutprov.
+Både kontroll och slutbygge körde 1 316 GPU-grupper och 962 144 169
+VU1-par utan träff på steggränsen. Android och öppet fönster ingick inte.
+
+74 av 74 tester passerade med standardval, krav på GPU, avstängda
+AVX och AVX2, två processorer utan hårdvaruintrinsics samt dold
+OpenCL-drivrutin. PS2-lösningen byggde utan varningar eller fel.
+UI byggde med 504 varningar och noll fel. Kärnans SHA-256 var
+identisk i UI, PS2-lösningen och det sista adapterprovet.

@@ -15,6 +15,7 @@ public sealed class IopTimers
         public long SubCycles;
         public bool Is32Bit;
         public int IrqBit;
+        public int ClockShift; // -1 selects HBlank, otherwise divide by 2^ClockShift
     }
 
     private readonly Channel[] _ch = new Channel[6];
@@ -43,11 +44,13 @@ public sealed class IopTimers
         for (int i = 0; i < 6; i++)
         {
             ref var c = ref _ch[i];
-            int prescale = GetPrescale(i, c.Mode);
-            c.SubCycles += iopCycles;
-            long ticks = prescale == 1 ? c.SubCycles : c.SubCycles / prescale;
-            if (ticks <= 0) continue;
-            c.SubCycles -= ticks * prescale;
+            long cycles = c.SubCycles + iopCycles;
+            c.SubCycles = cycles;
+            if (cycles <= 0) continue;
+            int shift = c.ClockShift;
+            long ticks = shift < 0 ? cycles / 2350 : cycles >> shift;
+            if (ticks == 0) continue;
+            c.SubCycles = shift < 0 ? cycles % 2350 : cycles - (ticks << shift);
 
             ulong prev = c.Count;
             ulong next = prev + (ulong)ticks;
@@ -74,14 +77,14 @@ public sealed class IopTimers
         }
     }
 
-    private static int GetPrescale(int idx, uint mode)
+    private static int GetClockShift(int idx, uint mode)
     {
         uint clk = (mode >> 8) & 3u;
         return idx switch
         {
-            2 => (clk & 2) != 0 ? 8 : 1,
-            4 or 5 => ((mode >> 13) & 3u) switch { 1 => 8, 2 => 16, 3 => 256, _ => 1 },
-            _ => (clk & 1) != 0 ? 2350 : 1 // HBlank approx or sysclk
+            2 => (clk & 2) != 0 ? 3 : 0,
+            4 or 5 => ((mode >> 13) & 3u) switch { 1 => 3, 2 => 4, 3 => 8, _ => 0 },
+            _ => (clk & 1) != 0 ? -1 : 0 // HBlank approx or sysclk
         };
     }
 
@@ -111,6 +114,7 @@ public sealed class IopTimers
                 c.SubCycles = 0;
                 break;
             case 0x4:
+                c.ClockShift = GetClockShift(idx, value);
                 c.Mode = (value & ~0x1800u) | (1u << 10);
                 c.Count = 0;
                 c.SubCycles = 0;

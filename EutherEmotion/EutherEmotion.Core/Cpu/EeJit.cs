@@ -34,6 +34,9 @@ public sealed unsafe class EeJit
     private static readonly int BranchTargetOffset = (int)Marshal.OffsetOf<EeState>(nameof(EeState.BranchTarget));
 
     private static readonly int GprOffset = (int)Marshal.OffsetOf<EeState>(nameof(EeState.Gpr));
+    private static readonly int FprOffset = (int)Marshal.OffsetOf<EeState>(nameof(EeState.Fpr));
+    private static readonly MethodInfo SingleMethod = typeof(EeInterpreter).GetMethod(
+        nameof(EeInterpreter.ExecuteSingle), BindingFlags.Static | BindingFlags.NonPublic)!;
     private static readonly int LoOffset = (int)Marshal.OffsetOf<EeState>(nameof(EeState.Lo));
     private static readonly int HiOffset = (int)Marshal.OffsetOf<EeState>(nameof(EeState.Hi));
     private static readonly int PcOffset = (int)Marshal.OffsetOf<EeState>(nameof(EeState.Pc));
@@ -184,7 +187,7 @@ public sealed unsafe class EeJit
         return ran;
     }
 
-    private static bool IsStore(uint instr) => (instr >> 26) is 0x1F or 0x28 or 0x29 or 0x2B or 0x3F;
+    private static bool IsStore(uint instr) => (instr >> 26) is 0x1F or 0x28 or 0x29 or 0x2B or 0x39 or 0x3F;
 
     private static bool IsJump(uint instr) =>
         (instr >> 26) is 2 or 3 || (instr & 0xFC00003Fu) is 8 or 9;
@@ -384,9 +387,17 @@ public sealed unsafe class EeJit
                 0x38 or 0x3A or 0x3B or 0x3C or 0x3E or 0x3F => true,
                 _ => false
             },
+            0x11 => ((instr >> 21) & 31) switch
+            {
+                0 or 4 => true, // MFC1, MTC1
+                0x10 => (instr & 63) is <= 7 or 0x16 or 0x18 or 0x19 or 0x1A or
+                    0x1C or 0x1D or 0x1E or 0x1F or 0x24 or 0x28 or 0x29 or 0x30 or 0x32 or 0x34 or 0x36,
+                0x14 => (instr & 63) == 0x20, // CVT.S.W
+                _ => false
+            },
             0x09 or 0x0A or 0x0B or 0x0C or 0x0D or 0x0E or 0x0F or 0x19 or
             0x1E or 0x1F or 0x20 or 0x21 or 0x23 or 0x24 or 0x25 or 0x27 or
-            0x28 or 0x29 or 0x2B or 0x33 or 0x37 or 0x3F => true,
+            0x28 or 0x29 or 0x2B or 0x31 or 0x33 or 0x37 or 0x39 or 0x3F => true,
             _ => false
         };
     }
@@ -501,6 +512,44 @@ public sealed unsafe class EeJit
                 EmitLoadGprU64(il, rs); il.Emit(OpCodes.Ldc_I8, (long)simm); il.Emit(OpCodes.Add); il.Emit(OpCodes.Stind_I8);
                 break;
 
+            case 0x11: // COP1
+                switch (rs)
+                {
+                    case 0: // MFC1 sign-extends the raw bits into the low 64 bits.
+                        if (rt == 0) break;
+                        EmitStoreGprAddress(il, rt);
+                        EmitFieldAddr(il, FprOffset + rd * 4);
+                        il.Emit(OpCodes.Ldind_I4);
+                        il.Emit(OpCodes.Conv_I8);
+                        il.Emit(OpCodes.Stind_I8);
+                        break;
+                    case 4: // MTC1
+                        EmitFieldAddr(il, FprOffset + rd * 4);
+                        EmitLoadGprU32(il, rt);
+                        il.Emit(OpCodes.Stind_I4);
+                        break;
+                    case 0x10:
+                        il.Emit(OpCodes.Ldarg_0);
+                        il.Emit(OpCodes.Ldc_I4, (int)instr);
+                        il.Emit(OpCodes.Call, SingleMethod);
+                        il.Emit(OpCodes.Pop); // supported function checked by CanCompileStraightLine
+                        break;
+                    case 0x14: // CVT.S.W
+                        EmitFieldAddr(il, FprOffset + shamt * 4);
+                        EmitFieldAddr(il, FprOffset + rd * 4);
+                        il.Emit(OpCodes.Ldind_I4);
+                        il.Emit(OpCodes.Conv_R4);
+                        il.Emit(OpCodes.Stind_R4);
+                        break;
+                }
+                break;
+            case 0x31: // LWC1
+                EmitFastLoad(il, rs, rt, simm, addrLocal, pageLocal, OpCodes.Ldind_U4, OpCodes.Nop,
+                    BusRead32Method, false, 32, fpr: true);
+                break;
+            case 0x39: // SWC1
+                EmitFastStore(il, rs, rt, simm, addrLocal, pageLocal, OpCodes.Stind_I4, BusWrite32Method, 32, fpr: true);
+                break;
             case 0x1E: // LQ
             case 0x1F: // SQ
                 EmitQuadword(il, rs, rt, simm, addrLocal, pageLocal, op == 0x1F);
@@ -604,17 +653,19 @@ public sealed unsafe class EeJit
         ILGenerator il, int rs, int rt, short simm,
         LocalBuilder addrLocal, LocalBuilder pageLocal,
         OpCode ldindOp, OpCode convOp, MethodInfo fallbackMethod,
-        bool signExtendSmall, int sizeBits)
+        bool signExtendSmall, int sizeBits, bool fpr = false)
     {
         EmitMemoryAddress(il, rs, simm, addrLocal, pageLocal, store: false);
         Label slowPath = il.DefineLabel();
-        Label done = il.DefineLabel();
+        Label writeBack = il.DefineLabel();
 
+        // Leave the destination below the value on either path. Unlike
+        // GPR zero, FPR zero is writable. MMIO reads must always execute.
+        if (fpr) EmitFieldAddr(il, FprOffset + rt * 4);
+        else if (rt != 0) EmitStoreGprAddress(il, rt);
         il.Emit(OpCodes.Ldloc, pageLocal);
         il.Emit(OpCodes.Brfalse, slowPath);
 
-        // Fast path: *(T*)(page + (addr & 0xFFF))
-        if (rt != 0) EmitStoreGprAddress(il, rt);
         il.Emit(OpCodes.Ldloc, pageLocal);
         il.Emit(OpCodes.Ldloc, addrLocal);
         il.Emit(OpCodes.Ldc_I4, EeMemory.PageMask);
@@ -622,36 +673,29 @@ public sealed unsafe class EeJit
         il.Emit(OpCodes.Conv_U);
         il.Emit(OpCodes.Add);
         il.Emit(ldindOp);
-        if (rt != 0)
-        {
-            if (convOp != OpCodes.Nop) il.Emit(convOp);
-            il.Emit(OpCodes.Stind_I8);
-        }
-        else il.Emit(OpCodes.Pop);
-        il.Emit(OpCodes.Br, done);
+        il.Emit(OpCodes.Br, writeBack);
 
-        // Slow path: EeBus.ReadT(addr)
         il.MarkLabel(slowPath);
-        if (rt != 0) EmitStoreGprAddress(il, rt);
         il.Emit(OpCodes.Ldarg_1);
         il.Emit(OpCodes.Ldloc, addrLocal);
         il.Emit(OpCodes.Call, fallbackMethod);
-        if (rt != 0)
+        if (signExtendSmall)
+            il.Emit(sizeBits == 8 ? OpCodes.Conv_I1 : OpCodes.Conv_I2);
+
+        il.MarkLabel(writeBack);
+        if (fpr) il.Emit(OpCodes.Stind_I4);
+        else if (rt != 0)
         {
-            if (signExtendSmall)
-                il.Emit(sizeBits == 8 ? OpCodes.Conv_I1 : OpCodes.Conv_I2);
             if (convOp != OpCodes.Nop) il.Emit(convOp);
             il.Emit(OpCodes.Stind_I8);
         }
         else il.Emit(OpCodes.Pop);
-
-        il.MarkLabel(done);
     }
 
     private void EmitFastStore(
         ILGenerator il, int rs, int rt, short simm,
         LocalBuilder addrLocal, LocalBuilder pageLocal,
-        OpCode stindOp, MethodInfo fallbackMethod, int sizeBits)
+        OpCode stindOp, MethodInfo fallbackMethod, int sizeBits, bool fpr = false)
     {
         EmitMemoryAddress(il, rs, simm, addrLocal, pageLocal, store: true);
         Label slowPath = il.DefineLabel();
@@ -666,24 +710,30 @@ public sealed unsafe class EeJit
         il.Emit(OpCodes.And);
         il.Emit(OpCodes.Conv_U);
         il.Emit(OpCodes.Add);
-        if (sizeBits == 64) EmitLoadGprU64(il, rt);
-        else EmitLoadGprU32(il, rt);
+        EmitStoreValue(il, rt, sizeBits, fpr);
         il.Emit(stindOp);
         il.Emit(OpCodes.Br, done);
 
         il.MarkLabel(slowPath);
         il.Emit(OpCodes.Ldarg_1);
         il.Emit(OpCodes.Ldloc, addrLocal);
-        if (sizeBits == 64) EmitLoadGprU64(il, rt);
-        else
-        {
-            EmitLoadGprU32(il, rt);
-            if (sizeBits == 8) il.Emit(OpCodes.Conv_U1);
-            else if (sizeBits == 16) il.Emit(OpCodes.Conv_U2);
-        }
+        EmitStoreValue(il, rt, sizeBits, fpr);
+        if (sizeBits == 8) il.Emit(OpCodes.Conv_U1);
+        else if (sizeBits == 16) il.Emit(OpCodes.Conv_U2);
         il.Emit(OpCodes.Call, fallbackMethod);
 
         il.MarkLabel(done);
+    }
+
+    private static void EmitStoreValue(ILGenerator il, int rt, int sizeBits, bool fpr)
+    {
+        if (fpr)
+        {
+            EmitFieldAddr(il, FprOffset + rt * 4);
+            il.Emit(OpCodes.Ldind_U4);
+        }
+        else if (sizeBits == 64) EmitLoadGprU64(il, rt);
+        else EmitLoadGprU32(il, rt);
     }
 
     private static void EmitFieldAddr(ILGenerator il, int offset)
