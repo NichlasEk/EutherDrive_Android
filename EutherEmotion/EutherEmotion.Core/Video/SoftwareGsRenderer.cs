@@ -108,7 +108,7 @@ public sealed class SoftwareGsRenderer : IGsRenderer
 
     public SoftwareGsRenderer(bool threaded)
     {
-        if (threaded && Environment.ProcessorCount >= 4) _triangles = new Triangle[128];
+        if (threaded && Environment.ProcessorCount >= 4) _triangles = new Triangle[512];
         if (threaded) _queue = new GsCommandQueue(ApplyQueuedRegister, FinishTriangles);
     }
 
@@ -681,32 +681,32 @@ public sealed class SoftwareGsRenderer : IGsRenderer
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    private uint ApplyTextureFunction(int ctx, uint tex, byte r, byte g, byte b, byte a)
+    private static uint Modulate(uint tex, byte r, byte g, byte b, byte a)
     {
-        uint tfx = _texTfx[ctx];
-        uint tcc = _texTcc[ctx];
-        if (tcc != 0 && tfx == 0 && System.Runtime.Intrinsics.X86.Sse2.IsSupported)
+        if (Sse2.IsSupported)
         {
             var source = Vector128.CreateScalar(tex).AsByte();
             var color = Vector128.CreateScalar(PackRgba(r, g, b, a)).AsByte();
             var product = Vector128.WidenLower(source) * Vector128.WidenLower(color);
             var scaled = (product >> 7).AsInt16();
-            return System.Runtime.Intrinsics.X86.Sse2.PackUnsignedSaturate(scaled, scaled).AsUInt32().ToScalar();
+            return Sse2.PackUnsignedSaturate(scaled, scaled).AsUInt32().ToScalar();
         }
-        byte tr = (byte)(tex & 0xFFu);
-        byte tg = (byte)((tex >> 8) & 0xFFu);
-        byte tb = (byte)((tex >> 16) & 0xFFu);
-        byte ta = tcc != 0 ? (byte)((tex >> 24) & 0xFFu) : a;
+        return PackRgba((byte)Math.Min(255, ((byte)tex * r) >> 7),
+            (byte)Math.Min(255, ((byte)(tex >> 8) * g) >> 7),
+            (byte)Math.Min(255, ((byte)(tex >> 16) * b) >> 7),
+            (byte)Math.Min(255, ((byte)(tex >> 24) * a) >> 7));
+    }
 
-        if (tfx == 1) // DECAL
-            return PackRgba(tr, tg, tb, ta);
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private uint ApplyTextureFunction(int ctx, uint tex, byte r, byte g, byte b, byte a)
+    {
+        bool useAlpha = _texTcc[ctx] != 0;
+        if (_texTfx[ctx] == 1) // DECAL
+            return useAlpha ? tex : (tex & 0xFFFFFF) | ((uint)a << 24);
 
-        // MODULATE (default, PS2 0x80 = 1.0)
-        byte mr = (byte)Math.Min(255, (tr * r) >> 7);
-        byte mg = (byte)Math.Min(255, (tg * g) >> 7);
-        byte mb = (byte)Math.Min(255, (tb * b) >> 7);
-        byte ma = tcc != 0 ? (byte)Math.Min(255, (ta * a) >> 7) : a;
-        return PackRgba(mr, mg, mb, ma);
+        // A texture without alpha leaves vertex alpha unchanged (0x80 = 1).
+        if (!useAlpha) tex = (tex & 0xFFFFFF) | 0x80000000;
+        return Modulate(tex, r, g, b, a);
     }
 
     private uint SampleTexture32(int ctx, int u, int v)
@@ -996,12 +996,12 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         if (_triangleCount == _triangles.Length) FinishTriangles();
     }
 
-    private static readonly ParallelOptions BandOptions = new() { MaxDegreeOfParallelism = 4 };
+    private static readonly ParallelOptions BandOptions = new() { MaxDegreeOfParallelism = Math.Min(6, Environment.ProcessorCount) };
 
     private void FinishTriangles()
     {
         if (_triangleCount == 0) return;
-        if (_estimatedPixels >= 16384 && _bottom - _top >= 31 && IndependentRows(_drawContext, _right, _bottom))
+        if (_estimatedPixels >= 8192 && _bottom - _top >= 31 && IndependentRows(_drawContext, _right, _bottom))
         {
             Parallel.For(_top >> 4, (_bottom >> 4) + 1, BandOptions, DrawBand);
             _parallelBatches++;
@@ -1114,13 +1114,24 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         }
     }
 
-    // Perspective-correct indexed MODULATE, opaque vertex alpha and Z16
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static uint AddRgb(uint dst, uint contribution)
+    {
+        if (Sse2.IsSupported)
+            return Sse2.AddSaturate(Vector128.CreateScalar(dst).AsByte(),
+                Vector128.CreateScalar(contribution & 0xFFFFFF).AsByte()).AsUInt32().ToScalar();
+        return PackRgba((byte)Math.Min(255, (byte)dst + (byte)contribution),
+            (byte)Math.Min(255, (byte)(dst >> 8) + (byte)(contribution >> 8)),
+            (byte)Math.Min(255, (byte)(dst >> 16) + (byte)(contribution >> 16)), (byte)(dst >> 24));
+    }
+
+    // Perspective-correct indexed textures with writable or read-only Z16
     // GEQUAL. Alpha failure is KEEP, so a failed depth test can reject the
-    // pixel before any texture read. Delay both writes until after sampling
+    // pixel before any texture read. Delay writes until after sampling
     // to preserve feedback when a texture shares VRAM with the destination.
     private void DrawIndexedSpan(int ctx, in Vertex a, in Vertex b, in Vertex c,
         int x, int end, int y, int e0, int e1, int e2, int dx0, int dx1, int dx2,
-        long area, ulong reciprocal, ulong depthScale)
+        long area, ulong reciprocal, ulong depthScale, ReadOnlySpan<uint> shaded, bool additive)
     {
         int width = _fbWidth[ctx];
         uint fb = _fbBase[ctx], zb = _zbufBase[ctx], format = _zFormat[ctx];
@@ -1143,6 +1154,9 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         ulong dr = unchecked((ulong)(dx0 * a.R + dx1 * b.R + dx2 * c.R) * reciprocal);
         ulong dg = unchecked((ulong)(dx0 * a.G + dx1 * b.G + dx2 * c.G) * reciprocal);
         ulong db = unchecked((ulong)(dx0 * a.B + dx1 * b.B + dx2 * c.B) * reciprocal);
+        var dimensions = Vector128.Create((float)tw, th, 0f, 0f);
+        var maximum = Vector128.Create(tw - 1, th - 1, 0, 0);
+        bool flatDepth = a.Z == b.Z && b.Z == c.Z;
         var stq0 = Vector128.Create(a.S, a.T, a.Q, 0f);
         var stq1 = Vector128.Create(b.S, b.T, b.Q, 0f);
         var stq2 = Vector128.Create(c.S, c.T, c.Q, 0f);
@@ -1151,20 +1165,31 @@ public sealed class SoftwareGsRenderer : IGsRenderer
              blue = unchecked(blue + db), z = unchecked(z + dz))
         {
             int zi = (int)(GsLayout.Address(zb, width, x, y, format) >> 1);
-            ushort depth = (ushort)(depthScale != 0 ? Math.BigMul(z, depthScale, out _) : z / (ulong)area);
+            ushort depth = flatDepth ? (ushort)c.Z : (ushort)(depthScale != 0 ? Math.BigMul(z, depthScale, out _) : z / (ulong)area);
             if (depth < depths[zi]) continue;
 
             var stq = stq0 * e0 + stq1 * e1 + stq2 * e2;
             float q = stq.GetElement(2);
             var uv = stq / (q == 0 ? area : q);
-            int u = Math.Clamp((int)(uv.GetElement(0) * tw), 0, tw - 1);
-            int v = Math.Clamp((int)(uv.GetElement(1) * th), 0, th - 1);
+            var coord = Vector128.ConvertToInt32(uv * dimensions);
+            coord = Vector128.Min(Vector128.Max(coord, Vector128<int>.Zero), maximum);
+            int u = coord.GetElement(0), v = coord.GetElement(1);
             int idx = four ? ReadVramPixel4(texBase, stride, u, v) : ReadVramPixel8(texBase, stride, u, v);
+            if (!shaded.IsEmpty)
+            {
+                uint contribution = shaded[idx];
+                if (contribution < 0x01000000) continue;
+                int dest = (int)(GsLayout.Address(fb, width, x, y) >> 2);
+                uint dst = pixels[dest];
+                pixels[dest] = additive ? AddRgb(dst, contribution)
+                    : (dst & 0xFF000000) | (contribution & 0xFFFFFF);
+                continue;
+            }
             if (swap) idx = (idx & ~0x18) | ((idx & 8) << 1) | ((idx & 16) >> 1);
             uint tex = _clutCache[(idx + palette) & 255];
             if (tex < 0x01000000) continue;
 
-            uint src = ApplyTextureFunction(ctx, tex, (byte)(red >> 56), (byte)(green >> 56), (byte)(blue >> 56), 128);
+            uint src = Modulate(tex, (byte)(red >> 56), (byte)(green >> 56), (byte)(blue >> 56), 128);
             depths[zi] = depth;
             int pos = (int)(GsLayout.Address(fb, width, x, y) >> 2);
             pixels[pos] = (pixels[pos] & 0xFF000000) | (src & 0xFFFFFF);
@@ -1211,10 +1236,13 @@ public sealed class SoftwareGsRenderer : IGsRenderer
         // half of the product is the exact quotient. Area one has no interior.
         ulong depthScale = !flatDepth && !ignoreDepth && area is > 1 and <= 65536
             ? ulong.MaxValue / (ulong)area + 1 : 0;
-        bool indexedDepth = Vector128.IsHardwareAccelerated && indexed && !useUv && !alphaBlend && _testReg[ctx] == 0x5000D &&
-            !_zbufMask[ctx] && _zFormat[ctx] is 0x32 or 0x3A && _fbPsm[ctx] == 0 &&
-            _fbMask[ctx] == 0xFF000000 && _texTcc[ctx] == 1 && _texTfx[ctx] == 0 &&
-            v0.A == 128 && v1.A == 128 && v2.A == 128 && area <= (1 << 24) && BitConverter.IsLittleEndian;
+        bool indexedZ16 = Vector128.IsHardwareAccelerated && indexed && !useUv && _testReg[ctx] == 0x5000D &&
+            _zFormat[ctx] is 0x32 or 0x3A && _fbPsm[ctx] == 0 && _fbMask[ctx] == 0xFF000000 &&
+            area <= (1 << 24) && BitConverter.IsLittleEndian;
+        bool indexedDepth = indexedZ16 && !alphaBlend && !_zbufMask[ctx] &&
+            _texTcc[ctx] == 1 && _texTfx[ctx] == 0 && v0.A == 128 && v1.A == 128 && v2.A == 128;
+        bool paletteDepth = indexedZ16 && fourBit && flatColor && _zbufMask[ctx] &&
+            (!alphaBlend || (byte)_alphaReg[ctx] == 0x48);
         // For 8-bit components n <= 255 * area. Using ceil(2^56 / area)
         // gives floor(n / area) exactly: 255 * area^2 < 2^56 for 12-bit
         // vertex spans. The product including rounding fits in a ulong.
@@ -1231,12 +1259,20 @@ public sealed class SoftwareGsRenderer : IGsRenderer
             TileAxis(v0.Y, v1.Y, v2.Y, v0.T, v1.T, v2.T, out y0, out tileHeight);
         Span<uint> palette = stackalloc uint[16];
         Span<int> columns = stackalloc int[tile ? maxX - minX + 1 : 0];
-        if (tile)
+        if (tile || paletteDepth)
         {
             // TEX0 snapshots the CLUT. Shade it once but read texels live
             // because the texture and destination may share VRAM.
             for (int i = 0; i < palette.Length; i++)
-                palette[i] = ApplyTextureFunction(ctx, _clutCache[(paletteBase + i) & 255], v2.R, v2.G, v2.B, v2.A);
+            {
+                uint src = ApplyTextureFunction(ctx, _clutCache[(paletteBase + i) & 255], v2.R, v2.G, v2.B, v2.A);
+                // ALPHA=0x48 adds a nonnegative source term to the destination.
+                // Saturating the term first is exact, even for alpha > 128.
+                palette[i] = paletteDepth && alphaBlend ? BlendGeneral(ctx, 0, src) : src;
+            }
+        }
+        if (tile)
+        {
             int tw = _texWidth[ctx];
             for (int i = 0; i < columns.Length; i++)
                 columns[i] = Math.Min((int)((float)(minX + i - x0) / tileWidth * tw), tw - 1);
@@ -1264,10 +1300,10 @@ public sealed class SoftwareGsRenderer : IGsRenderer
             e0 += first * dx0;
             e1 += first * dx1;
             e2 += first * dx2;
-            if (indexedDepth)
+            if (indexedDepth || paletteDepth)
             {
                 DrawIndexedSpan(ctx, v0, v1, v2, minX + first, minX + last, y,
-                    e0, e1, e2, dx0, dx1, dx2, area, reciprocal, depthScale);
+                    e0, e1, e2, dx0, dx1, dx2, area, reciprocal, depthScale, paletteDepth ? palette : default, alphaBlend);
                 continue;
             }
             for (int x = minX + first; x <= minX + last; x++, e0 += dx0, e1 += dx1, e2 += dx2)

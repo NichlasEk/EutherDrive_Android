@@ -712,3 +712,84 @@ Samtliga 25 BGRA-bilder, PCM-kontrollsummor och XGKICK-tal matchade
 även i omtestet. Väntan på GS i menyn under bild 501–1 000 ökade
 från 4,31 till 5,05 s. Väntan mäter hur länge CPU-tråden står still
 vid Flush och beror även på när den når anropet.
+
+## 2026-12-12 – Synligt fönster och senare delen av första banan
+
+### Fönstertest med ed24e8c4
+
+Jag startade Release-bygget av EutherDrive.UI på Linux med sökvägen
+till Gradius V som argument. OpenGL var aktivt för presentationen.
+I första försöket blev spelbilden svart efter Konami-loggan. Processen
+levde fortfarande. I andra försöket valde jag Yes med vänster och X,
+tryckte Enter upprepade gånger under introt och bekräftade med X.
+Huvudmenyn, spelarvalet och första banan syntes i fönstret. Skeppet,
+fienderna och den rullande bakgrunden syntes även i senare bilder.
+
+Med `EUTHERDRIVE_SPEEDLOCK_LOG=1` var medelvärdet av 16 mätvärden
+i början av banan 30,0 emulerade bildrutor/s. I scener med många
+fiender visade loggen periodvis 10–15. Andra lokala prov pågick
+under delar av körningen. Värdena avser emulatorns takt. Antalet
+unika bilder som nådde skärmen mättes inte.
+
+### Separat diagnos av introt
+
+Med samma handkontrollsekvens som i adapterprovet men utan tidiga
+Start-tryckningar låg XGKICK kvar på 78 104 från bildruta 1 000 till
+1 100 med Halted=0 och helsvart bild. Under bildruta 1 001–1 050
+loggades 2 408 718 skrivningar till 0x10002000 och lika många läsningar
+vardera från 0x10002010, 0x10002000 och 0x10002004. EeBus saknar
+hantering för dessa adresser och returnerar noll. Kommandona
+0x40000000 och upprepade 0x40000008 motsvarar FDEC i
+[PS2tek, IPU I/O Registers och IPU Commands](https://psi-rockin.github.io/ps2tek/).
+Videodekodningen återstår. Tidiga Start-tryckningar gör att det går
+att testa spelgrafiken separat.
+
+### Grafik efter bildruta 3 700
+
+Jag spelade in GS-kommandon för bildruta 3 701–3 770 i en lokal
+testkopia av ed24e8c4. Två ritlägen med konstant hörnfärg, 4-bitars
+palett och skrivskyddat djup stod för cirka 40 miljoner täckta pixlar.
+Det ena adderar källfärgen multiplicerad med alfa till målfärgen.
+
+- GS förbereder dessa 16 palettbidrag före pixelberäkningen. Djuptestet
+  kan hoppa över dolda pixlar och texturindex läses i ritordning.
+  Additiv blandning använder mättad addition med bibehållen målalfakanal.
+- U och V begränsas tillsammans med vektorinstruktioner. Konstant
+  djup kan användas direkt utan division.
+- Trådad GS kan samla 512 trianglar och dela oberoende rader mellan
+  högst sex trådar vid minst 8 192 uppskattade pixlar och 32 rader.
+
+Tre trådade återspelningar per variant med 701 600 primitiver gav
+följande medianer. Alla omgångar matchade slutminnet och SHA-256 över
+de 70 VRAM-bilderna var
+`238216C5C71F1D59595C0F54A4DFFC3C23BF2E2F2D4FCCA381362C6673A0D7D0`.
+
+| Variant | Tid för GS |
+|---|---:|
+| ed24e8c4 | 4 455 ms |
+| Vektorberäkningar och ändrad arbetsfördelning | 4 097 ms |
+| Även palettberäkning med skrivskyddat djup | 3 060 ms |
+
+### Kontroll med hela emulatorn
+
+I två längre adapterkörningar tog bildruta 3 401–3 700 först 24,08 s
+och sedan 19,36 s, motsvarande cirka 12,5 respektive 15,5 emulerade
+bildrutor/s. Till bildruta 3 700 tog det totalt 134,93 respektive
+134,76 s. För bildruta 2 001–2 500 tog det 15,62 respektive 21,94 s.
+Körningarna överlappade andra prov och byggen i olika grad och hade
+olika mätkod. Det går därför inte att fastställa en vinst för hela
+spelet utifrån dessa tider.
+
+Alla 37 BGRA-stickprov samt mätvärden för ljud och XGKICK matchade
+den tidigare körningen. De första 25 PCM-kontrollsummorna matchade
+också det separata adapterprovet i ed24e8c4. Den slutliga PS2-kärnan
+gav samma SHA-256 över VRAM och samma slutminne för samtliga tre
+GS-spår (meny, tidig och senare del av banan). En ren Release-kopia
+klarade 58/58 tester i normalt läge och med hårdvaruinstruktioner
+avstängda samt två logiska processorer. UI-bygget hade 504 varningar
+och 0 fel. Kärnans SHA-256 matchade adapterprovets.
+
+Jag öppnade även det nya UI-bygget med samma startsekvens. Första
+banan syntes med skepp och fiender. Tre tidiga mätvärden var 32,7,
+35,6 och 34,0 emulerade bildrutor/s. Det är ögonblicksvärden under
+spel och ingen mätning av hela banan.

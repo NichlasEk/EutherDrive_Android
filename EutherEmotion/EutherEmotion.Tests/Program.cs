@@ -385,6 +385,44 @@ internal static unsafe class Program
         }
     }
 
+    private static void TestPaletteDepth()
+    {
+        using var fast = new Core.Video.SoftwareGsRenderer(threaded: true);
+        using var reference = new Core.Video.SoftwareGsRenderer();
+        foreach (bool blend in new[] { false, true })
+        foreach (uint texture in new uint[] { 0x3000, 0, 0x2000 })
+        {
+            foreach (var gs in new[] { fast, reference })
+            {
+                gs.Reset();
+                new Random(936).NextBytes(gs.Vram);
+                gs.WriteInternalRegister(0x4C, (0xFF000000ul << 32) | (6ul << 16));
+                gs.WriteInternalRegister(0x4E, 256 | (10ul << 24) | (1ul << 32));
+                gs.WriteInternalRegister(0x47, gs == fast ? 0x5000Dul : 0x5000Ful);
+                gs.WriteInternalRegister(0x42, 0x48);
+                gs.WriteInternalRegister(0, blend ? 0x5Bul : 0x1Bul);
+                foreach (uint mode in new uint[] { 0, 1, 2, 3 })
+                {
+                    gs.WriteInternalRegister(6, texture | (4ul << 14) | (0x14ul << 20) |
+                        (8ul << 26) | (8ul << 30) | ((ulong)mode << 34) | (0x3800ul << 37) |
+                        (3ul << 56) | (1ul << 61));
+                    void Vertex(int x, int y, float q, uint depth)
+                    {
+                        uint s = BitConverter.SingleToUInt32Bits(q * (x / 216f - 0.1f));
+                        uint t = BitConverter.SingleToUInt32Bits(q * (y / 180f - 0.1f));
+                        gs.WriteInternalRegister(2, s | ((ulong)t << 32));
+                        gs.WriteInternalRegister(1, 0xDFE63F97u | ((ulong)BitConverter.SingleToUInt32Bits(q) << 32));
+                        gs.WriteInternalRegister(5, (uint)((x << 4) | (y << 20)) | ((ulong)depth << 32));
+                    }
+                    Vertex(0, 0, 1, 0xF000);
+                    Vertex(250, 0, 0.5f, 0x1234);
+                    Vertex(0, 250, 2, 0x8888);
+                }
+            }
+            Assert(fast.Vram.SequenceEqual(reference.Vram), $"Read-only Z16S, blend {blend}, TEX {texture:X}");
+        }
+    }
+
     private static void TestIndexedSpans()
     {
         using var fast = new Core.Video.SoftwareGsRenderer(threaded: true);
@@ -405,13 +443,13 @@ internal static unsafe class Program
                     (7ul << 26) | (7ul << 30) | (1ul << 34) | (0x3800ul << 37) |
                     (5ul << 56) | (1ul << 61));
                 gs.WriteInternalRegister(0, 0x1B);
-                void Vertex(int x, int y, float q, uint rgb)
+                void Vertex(int x, int y, float q, uint rgb, uint? depth = null)
                 {
                     uint s = BitConverter.SingleToUInt32Bits(rng.NextSingle() * 2 - 0.5f);
                     uint t = BitConverter.SingleToUInt32Bits(rng.NextSingle() * 2 - 0.5f);
                     gs.WriteInternalRegister(2, s | ((ulong)t << 32));
                     gs.WriteInternalRegister(1, rgb | 0x80000000u | ((ulong)BitConverter.SingleToUInt32Bits(q) << 32));
-                    gs.WriteInternalRegister(5, (uint)((x << 4) | (y << 20)) | ((ulong)rng.NextInt64(1L << 32) << 32));
+                    gs.WriteInternalRegister(5, (uint)((x << 4) | (y << 20)) | ((ulong)(depth ?? (uint)rng.NextInt64(1L << 32)) << 32));
                 }
                 for (int i = 0; i < 12; i++)
                 {
@@ -420,6 +458,11 @@ internal static unsafe class Program
                     Vertex(size, 0, -1, i == 0 ? 0xFFFFFFu : 0x1300AAu);
                     Vertex(0, size, 1, i == 0 ? 0xFFFFFFu : 0xF38714u);
                 }
+                // Flat Z with high bits set and a zero-Q edge exercises the
+                // Z16 truncation and the projection fallback together.
+                Vertex(0, 0, 1, 0xD07060, 0x1234FFFF);
+                Vertex(256, 0, -1, 0x506070, 0x1234FFFF);
+                Vertex(0, 256, 1, 0xFFE030, 0x1234FFFF);
             }
             Assert(fast.Vram.SequenceEqual(reference.Vram), $"Indexed span PSM {psm:X}, Z {zFormat}, TEX {texture:X}");
         }
@@ -849,6 +892,7 @@ internal static unsafe class Program
         Run("GS depth blocks and alias fallback", TestGsDepthBlocks);
         Run("GS solid blend spans match scalar pixels", TestSolidBlendSpans);
         Run("GS indexed tiles match general rasterizer", TestIndexedTiles);
+        Run("GS read-only depth and additive indexed shading", TestPaletteDepth);
         Run("GS indexed spans match general rasterizer", TestIndexedSpans);
         Run("GS source alpha matches channel arithmetic", TestGsBlend);
         Run("GS aligned block fills match individual pixels", TestGsBlockFill);
