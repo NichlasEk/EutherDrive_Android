@@ -134,7 +134,7 @@ internal static unsafe class Program
             using var gs = new Core.Video.SoftwareGsRenderer(threaded);
             gs.Reset();
             var gif = new Core.Video.GifController(gs);
-            // PACKED RGBA, XYZ2 repeated over multiple queue wraps.
+            // PACKED RGBA and XYZ2 span a full command ring.
             const int count = 16384;
             gif.WriteQword(Vector128.Create((2ul << 60) | (1ul << 46) | count, 0x51ul).AsUInt32());
             for (uint i = 0; i < count; i++)
@@ -411,6 +411,29 @@ internal static unsafe class Program
             }
             Assert(fast.Vram.SequenceEqual(reference.Vram), $"Indexed tile width {width}, TEX {texture:X}");
         }
+    }
+
+    private static void TestGsQueueWraps()
+    {
+        using var serial = new Core.Video.SoftwareGsRenderer();
+        using var queued = new Core.Video.SoftwareGsRenderer(threaded: true);
+        // No VBlank or readback during the burst. Offset the color/position
+        // pairs by one command to split a pair at every packet boundary.
+        const int points = 3 * 16384;
+        foreach (var gs in new[] { serial, queued })
+        {
+            gs.Reset();
+            gs.WriteInternalRegister(0, 0);
+            for (int i = 0; i < points; i++)
+            {
+                gs.WriteInternalRegister(1, 0x80000000u | (uint)i);
+                gs.WriteInternalRegister(5, (uint)(((i % 512) << 4) | ((i / 512) << 20)));
+            }
+            gs.Flush();
+            gs.Flush();
+        }
+        AssertEq(queued.PrimitivesDrawn, (long)points, "Every queued position kicked exactly once");
+        Assert(queued.Vram.SequenceEqual(serial.Vram), "Colors and positions survive three ring wraps");
     }
 
     private static void TestGsQueueBoundary()
@@ -1329,6 +1352,7 @@ internal static unsafe class Program
         Run("GS incremental edges and exact color division", TestTriangleColor);
         Run("CDVD fixed RTC and BCD output", TestFixedRtc);
         Run("GS clipped band edges and threshold", TestGsBandEdges);
+        Run("GS command bursts and split register pairs", TestGsQueueWraps);
         Run("GS full queue blocks and changing triangle blend modes", TestGsQueueBoundary);
         Run("GS parallel bands, order and alias fallback", TestGsBands);
         Run("GS threaded command ordering, IRQ, reset and shutdown", TestGsQueue);

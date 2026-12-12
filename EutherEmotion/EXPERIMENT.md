@@ -1414,3 +1414,65 @@ tömning av cachen och kolliderande adresser.
 PS2-lösningen byggde utan varningar eller fel. UI byggde med 504
 varningar och noll fel. Kärnans SHA-256 i UI matchade spelprovet.
 Android och öppet fönster ingick inte i denna mätning.
+
+## 2026-12-12 – Kortare paket i den trådade grafikkön
+
+Gradius V kördes från start i Ps2Adapter utan fönster med samma knappsekvens,
+trådad GS och OpenCL på RTX 4090. I ett separat grafikspår över bildruta
+3 701–3 770 förekom 3 203 097 registerskrivningar, cirka 45 800 per bildruta.
+Den tidigare kön hade åtta paket med 2 048 kommandon. Om kön fylldes fick
+emuleringstråden vänta på att renderaren skulle lämna tillbaka ett paket.
+
+### Väntetid under bildruta 3 401–3 700
+
+Tillfällig mätkod tog tid runt `Monitor.Wait` på emuleringstråden vid
+full kö och vid `Flush`. Väntan inkluderar schemaläggning och återtagning
+av låset. I första körningen var även perf aktivt under den senare delen.
+Övrig CPU-belastning varierade. En körning per variant.
+
+| Paket × kommandon | Lagring | Full kö | Flush | 300 bildrutor |
+| --- | --- | ---: | ---: | ---: |
+| 8 × 2 048 | Register och värde i tuppel | 3,030 s | 0,514 s | 13,24 s |
+| 64 × 512 | Register och värde i tuppel | 0,150 s | 0,230 s | 10,24 s |
+| 128 × 256 | Separata arrayer | 0,154 s | 0,176 s | 11,49 s |
+
+Båda försöken minskade väntan även när tömningen räknades med.
+Slutbygget kombinerar paket om 512 kommandon med separata arrayer för
+registernummer och 64-bitarsvärden. På den här x64-värden ryms då 32 768
+kommandon i 288 KiB elementdata, jämfört med 256 KiB för 16 384 kommandon
+tidigare. Objekt och arrayhuvuden tillkommer. Publicering av ett fullt
+paket avslutar fortfarande inte pågående triangelritning. VBlank och
+Flush avslutar den även när det sista paketet blev exakt fullt.
+
+### Slutprov utan mätkod i kön
+
+A är `f40b2c00` och B är slutbygget med 64 paket om 512 kommandon
+och separata arrayer. Kärnfilens SHA-256 kontrollerades för varje
+körning. Ordningen var A, B, A, B.
+
+| Version | 3 800 bildrutor | 2 001–2 500 | 3 401–3 700 |
+| --- | ---: | ---: | ---: |
+| A1 | 152,34 s | 28,6 bilder/s | 9,2 bilder/s |
+| B1 | 95,90 s | 41,6 bilder/s | 17,94 bilder/s |
+| A2 | 111,21 s | 35,3 bilder/s | 19,9 bilder/s |
+| B2 | 100,35 s | 40,4 bilder/s | 21,85 bilder/s |
+
+Båda slutproven hade kortare totaltid än kontrollerna i den här serien.
+Andra byggen och emulatorer belastade värden olika mycket, särskilt i
+första kontrollen. Den gamla versionen tog 96,85 s i föregående omgång.
+Det går inte att tillskriva kön en bestämd FPS-vinst. Försöket med
+512 kommandon och tuppellagring nådde 29,3 bilder/s i det tunga
+avsnittet, vilket slutproven inte upprepade.
+
+Alla sju adapterkörningar matchade 38 sparade BGRA-bilder och ljudhasharna
+för 38 block om 100 bildrutor från föregående omgång. Varje slutprov
+körde 1 316 GPU-grupper och 962 144 169 VU1-par utan träff på steggränsen.
+
+Samtliga tre grafikspår om 70 bildrutor matchade tidigare VRAM-hashar
+och slutminnen. 70 av 70 tester passerade med standardval, krav på GPU,
+AVX och AVX2 avstängda, två processorer utan hårdvaruintrinsics samt
+dold OpenCL-drivrutin. Det nya testet skickar 98 305 kommandon över tre
+varv i kön med färg och position på varsin sida om paketgränserna.
+PS2-lösningen byggde utan varningar eller fel. UI byggde med 504
+varningar och noll fel. Kärnans SHA-256 i UI matchade slutproven.
+Android och öppet fönster ingick inte i denna mätning.

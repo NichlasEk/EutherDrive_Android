@@ -2,7 +2,7 @@
 
 **Senast uppdaterad:** 2026-12-12<br>
 **Branch:** `main`  
-**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **69/69** enhetstester gröna.
+**Bygge & tester:** `EutherEmotion.sln` bygger med **0 varningar, 0 fel** (`net8.0`) — **70/70** enhetstester gröna.
 
 ---
 
@@ -14,7 +14,8 @@
 - **VU1-JIT** genererar SIMD-operationer direkt och körde 87 procent av instruktionsparen i kompilerade block i Gradius V. Det syntetiska VU1-provet tog cirka 105 ms mot 270 ms tidigare.
 - **Valbar OpenCL-rendering på Linux** med `EUTHEREMOTION_GPU=1` återanvänder oförändrade ytor. Uppladdning av ytdata minskade 54 procent i det tunga grafikspåret. CPU är standard för GS.
 - **Indexerade trianglar med Z16 och Z16S** använder förberäknade kolumnadresser på CPU. På datorer med Vector256 beräknar mjukvaru-GS åtta texturkoordinatpar samtidigt för rader från 16 pixlar.
-- **EE-JIT** återgår till kompilerade block efter tolkade hopp och prioriterar återkommande loopar. I Gradius V med OpenCL på RTX 4090 utan fönster tog 3 800 bildrutor 96,85 s mot 102,99 s i kontrollen. Banstarten nådde 41,6 bilder/s och det tunga avsnittet 23,0. Se [mätningarna](EXPERIMENT.md).
+- **EE-JIT** återgår till kompilerade block efter tolkade hopp och prioriterar återkommande loopar.
+- **Trådad grafikkö** skickar paket om 512 kommandon och rymmer 32 768 skrivningar. Med OpenCL på RTX 4090 utan fönster tog 3 800 bildrutor i Gradius V 95,90 och 100,35 s i två slutprov. Bakgrundslasten varierade kraftigt. Se [mätningarna](EXPERIMENT.md).
 - **EutherDrive-integration:** `Ps2Adapter` är kopplad i `EutherDrive.Core` och `EutherDrive.UI` med stöd för `.elf`, `.iso` (med automatisk BIOS-detektering) och 4 MB PS2 BIOS `.bin`.
 
 ---

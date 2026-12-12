@@ -6,14 +6,20 @@ namespace EutherEmotion.Core.Video;
 // The producer never reuses a batch until its last command has been applied.
 internal sealed class GsCommandQueue : IDisposable
 {
+    // Publish short packets to overlap rasterization with VU1 execution.
+    // Keep room for a burst of 32K writes without a per-command tuple's padding.
+    private const int PacketSize = 512;
+    private const int PacketCount = 32768 / PacketSize;
+
     private sealed class Batch
     {
-        public readonly (byte Register, ulong Value)[] Commands = new (byte, ulong)[2048];
+        public readonly byte[] Registers = new byte[PacketSize];
+        public readonly ulong[] Values = new ulong[PacketSize];
         public int Count;
         public bool Finish;
     }
 
-    private readonly Batch[] _ring = [new(), new(), new(), new(), new(), new(), new(), new()];
+    private readonly Batch[] _ring = Enumerable.Range(0, PacketCount).Select(_ => new Batch()).ToArray();
     private readonly Thread _worker;
     private readonly Action<byte, ulong> _draw;
     private readonly Action _finishBatch;
@@ -34,8 +40,10 @@ internal sealed class GsCommandQueue : IDisposable
     public void Add(byte register, ulong value)
     {
         var batch = _current;
-        batch.Commands[batch.Count++] = (register, value);
-        if (batch.Count == batch.Commands.Length) Publish(finish: false);
+        int index = batch.Count++;
+        batch.Registers[index] = register;
+        batch.Values[index] = value;
+        if (batch.Count == PacketSize) Publish(finish: false);
     }
 
     // A full transport block need not terminate a draw. Explicit publication
@@ -86,10 +94,7 @@ internal sealed class GsCommandQueue : IDisposable
                 }
 
                 for (int i = 0; i < batch.Count; i++)
-                {
-                    var (reg, value) = batch.Commands[i];
-                    _draw(reg, value);
-                }
+                    _draw(batch.Registers[i], batch.Values[i]);
                 if (batch.Finish) _finishBatch();
 
                 lock (_ring)
